@@ -5,7 +5,7 @@
 **Visual semantic version control for scenes, SVGs, design tokens, and AI agents.**
 
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 [![MCP Ready](https://img.shields.io/badge/MCP-10%20agent%20tools-purple.svg)](#ai-agents-over-mcp)
 [![Offline HTML Diff](https://img.shields.io/badge/visual%20diff-zero--CDN%20HTML-brightgreen.svg)](#interactive-offline-visual-diffs)
 
@@ -309,4 +309,4 @@ Tests cover graph invariants, deterministic canonical serialization, typed diffs
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
+Licensed under the [MIT License](LICENSE).
