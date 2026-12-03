@@ -1,0 +1,228 @@
+use vgit_core::{Author, AuthorKind, OperationKind, SceneGraph, SceneNode, Store};
+
+fn scene(fill: &str) -> SceneGraph {
+    let mut graph = SceneGraph::new("root", "group");
+    graph
+        .add_child(
+            &vgit_core::NodeId::from("root"),
+            SceneNode::new("shape", "rect"),
+        )
+        .unwrap();
+    graph
+        .set_prop(&"shape".into(), "fill", vgit_core::PropValue::color(fill))
+        .unwrap();
+    graph
+}
+
+fn human() -> Author {
+    Author::human("Sam")
+}
+
+#[test]
+fn blobs_are_content_addressed_and_deduplicated() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+
+    let first = store.put_blob(b"same asset bytes").unwrap();
+    let second = store.put_blob(b"same asset bytes").unwrap();
+    let different = store.put_blob(b"different bytes").unwrap();
+
+    assert_eq!(first, second);
+    assert_ne!(first, different);
+    assert_eq!(store.blob_count().unwrap(), 2);
+    assert_eq!(store.get_blob(first).unwrap(), b"same asset bytes");
+    assert_eq!(first, vgit_core::BlobHash::of(b"same asset bytes"));
+}
+
+#[test]
+fn snapshots_are_deduplicated_and_round_trip() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+    let graph = scene("#ff0000");
+
+    let first = store.write_snapshot(&graph).unwrap();
+    let second = store.write_snapshot(&graph).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(store.read_snapshot(first).unwrap(), graph);
+
+    let other = store.write_snapshot(&scene("#00ff00")).unwrap();
+    assert_ne!(first, other);
+}
+
+#[test]
+fn commits_record_author_timestamp_message_and_parents() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+    let graph = scene("#ff0000");
+
+    let first = store
+        .commit_at("main", &graph, "initial", human(), 1_700_000_000)
+        .unwrap();
+    let commit = store.read_commit(first).unwrap();
+    assert!(commit.parents.is_empty());
+    assert_eq!(commit.author.kind, AuthorKind::Human);
+    assert_eq!(commit.author.name, "Sam");
+    assert_eq!(commit.timestamp, 1_700_000_000);
+    assert_eq!(commit.message, "initial");
+    assert_eq!(store.read_snapshot(commit.snapshot).unwrap(), graph);
+
+    let agent = Author::agent("scene-bot");
+    let second = store
+        .commit_at(
+            "main",
+            &scene("#00ff00"),
+            "agent edit",
+            agent,
+            1_700_000_100,
+        )
+        .unwrap();
+    let commit = store.read_commit(second).unwrap();
+    assert_eq!(commit.parents, vec![first]);
+    assert_eq!(commit.author.kind, AuthorKind::Agent);
+    assert_eq!(store.branch_commit("main").unwrap(), Some(second));
+}
+
+#[test]
+fn undo_commit_restores_the_previous_branch_tip_and_can_remove_an_initial_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+
+    let first = store
+        .commit_at("main", &scene("#ff0000"), "one", human(), 10)
+        .unwrap();
+    let second = store
+        .commit_at("main", &scene("#00ff00"), "two", human(), 20)
+        .unwrap();
+    assert_eq!(store.branch_commit("main").unwrap(), Some(second));
+
+    let undone = store.undo_last().unwrap().unwrap();
+    assert_eq!(undone.operation, OperationKind::Commit);
+    assert_eq!(store.branch_commit("main").unwrap(), Some(first));
+    assert_eq!(store.oplog().unwrap().len(), 1);
+
+    let undone = store.undo_last().unwrap().unwrap();
+    assert_eq!(undone.before, None);
+    assert_eq!(store.branch_commit("main").unwrap(), None);
+    assert!(store.oplog().unwrap().is_empty());
+    assert!(store.undo_last().unwrap().is_none());
+}
+
+#[test]
+fn undo_branch_create_and_delete() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+    let commit = store
+        .commit_at("main", &scene("#ff0000"), "base", human(), 10)
+        .unwrap();
+
+    store.create_branch("feature/one", commit).unwrap();
+    assert_eq!(store.branch_commit("feature/one").unwrap(), Some(commit));
+    assert_eq!(store.branches().unwrap().len(), 2);
+
+    store.undo_last().unwrap();
+    assert_eq!(store.branch_commit("feature/one").unwrap(), None);
+    assert_eq!(store.branch_commit("main").unwrap(), Some(commit));
+
+    store.create_branch("feature/one", commit).unwrap();
+    store.delete_branch("feature/one").unwrap();
+    assert_eq!(store.branch_commit("feature/one").unwrap(), None);
+
+    store.undo_last().unwrap();
+    assert_eq!(store.branch_commit("feature/one").unwrap(), Some(commit));
+    store.undo_last().unwrap();
+    assert_eq!(store.branch_commit("feature/one").unwrap(), None);
+}
+
+#[test]
+fn undo_merge_restores_the_target_branch() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+
+    let base = store
+        .commit_at("main", &scene("#000000"), "base", human(), 10)
+        .unwrap();
+    let ours = store
+        .commit_at("main", &scene("#ff0000"), "ours", human(), 20)
+        .unwrap();
+    store.create_branch("feature", base).unwrap();
+    let theirs = store
+        .commit_at("feature", &scene("#0000ff"), "theirs", human(), 30)
+        .unwrap();
+
+    let merge = store
+        .merge_at(
+            "main",
+            "feature",
+            &scene("#00ff00"),
+            "merge feature",
+            Author::agent("merger"),
+            40,
+        )
+        .unwrap();
+    let commit = store.read_commit(merge).unwrap();
+    assert_eq!(commit.parents, vec![ours, theirs]);
+    assert_eq!(commit.author.kind, AuthorKind::Agent);
+    assert_eq!(store.branch_commit("main").unwrap(), Some(merge));
+
+    let undone = store.undo_last().unwrap().unwrap();
+    assert_eq!(undone.operation, OperationKind::Merge);
+    assert_eq!(store.branch_commit("main").unwrap(), Some(ours));
+    assert_eq!(store.branch_commit("feature").unwrap(), Some(theirs));
+    assert_eq!(
+        store.read_commit(merge).unwrap(),
+        commit,
+        "objects are immutable"
+    );
+}
+
+#[test]
+fn invalid_branch_names_and_missing_objects_are_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+    let commit = store
+        .commit_at("main", &scene("#000000"), "base", human(), 10)
+        .unwrap();
+
+    assert!(store.create_branch("../escape", commit).is_err());
+    assert!(store.create_branch("bad name", commit).is_err());
+    assert!(store.create_branch("main", commit).is_err());
+    assert!(
+        store
+            .create_branch("missing", vgit_core::BlobHash::of(b"no"))
+            .is_err()
+    );
+    assert!(store.read_commit(vgit_core::BlobHash::of(b"no")).is_err());
+}
+
+#[test]
+fn oplog_survives_reopen_and_undoes_last_operation() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+    let first = store
+        .commit_at("main", &scene("#000000"), "one", human(), 10)
+        .unwrap();
+    let second = store
+        .commit_at("main", &scene("#ffffff"), "two", human(), 20)
+        .unwrap();
+    assert_eq!(store.branch_commit("main").unwrap(), Some(second));
+    drop(store);
+
+    let store = Store::open(directory.path()).unwrap();
+    assert_eq!(store.oplog().unwrap().len(), 2);
+    store.undo_last().unwrap();
+    assert_eq!(store.branch_commit("main").unwrap(), Some(first));
+    assert_eq!(store.oplog().unwrap().len(), 1);
+}
+
+#[test]
+fn repository_layout_is_created_and_reopenable() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+    assert!(store.vgit_path().join("blobs").is_dir());
+    assert!(store.vgit_path().join("refs/heads").is_dir());
+    assert!(store.vgit_path().join("oplog.jsonl").is_file());
+    drop(store);
+
+    let reopened = Store::open(directory.path()).unwrap();
+    assert!(reopened.oplog().unwrap().is_empty());
+}

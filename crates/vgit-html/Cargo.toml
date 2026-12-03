@@ -1,0 +1,15 @@
+[package]
+name = "vgit-html"
+description = "Self-contained interactive visual diff renderer for vgit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vgit-adapters = { path = "../vgit-adapters" }
+vgit-core = { path = "../vgit-core" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

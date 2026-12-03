@@ -1,0 +1,18 @@
+[package]
+name = "vgit-mcp"
+description = "Stdio MCP server exposing vgit semantic scene operations to AI agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vgit-adapters = { path = "../vgit-adapters" }
+vgit-core = { path = "../vgit-core" }
+vgit-html = { path = "../vgit-html" }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "vgit-cli"
+description = "Command-line interface, Git bridge, and MCP launcher for vgit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vgit"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+vgit-adapters = { path = "../vgit-adapters" }
+vgit-core = { path = "../vgit-core" }
+vgit-html = { path = "../vgit-html" }
+vgit-mcp = { path = "../vgit-mcp" }
+
+[dev-dependencies]
+tempfile.workspace = true

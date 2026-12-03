@@ -1,0 +1,15 @@
+[package]
+name = "vgit-adapters"
+description = "Built-in SVG and JSON/W3C design token adapters for vgit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+roxmltree.workspace = true
+serde_json.workspace = true
+vgit-core = { path = "../vgit-core" }
+
+[dev-dependencies]
+tempfile.workspace = true
