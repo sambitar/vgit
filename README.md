@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="examples/vgit-logo/merged.svg" alt="vgit logo" width="128"/>
+
 # vgit
 
 **Semantic version control for visual & structured assets — SVGs, W3C design tokens, creative tools, and AI agents.**
@@ -7,13 +9,9 @@
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MCP Ready](https://img.shields.io/badge/MCP-10%20agent%20tools-purple.svg)](#ai-agents-over-mcp)
-[![Offline HTML Diff](https://img.shields.io/badge/visual%20diff-zero--CDN%20HTML-brightgreen.svg)](#interactive-offline-visual-diffs)
+[![Offline HTML Diff](https://img.shields.io/badge/visual%20diff-zero--CDN%20HTML-brightgreen.svg)](#see-it-in-action)
 
-[Why vgit](#why-vgit) • [Who It's For](#who-its-for) • [Features](#key-features) • [Quickstart](#quickstart) • [AI Agents (MCP)](#ai-agents-over-mcp) • [Rust API](#rust-api)
-
-<br/>
-
-<img src="docs/assets/vgit-overview.svg" alt="vgit Semantic 3-Way Merge Overview" width="100%"/>
+[See It in Action](#see-it-in-action) • [Why vgit](#why-vgit) • [Features](#key-features) • [Quickstart](#quickstart) • [AI Agents (MCP)](#ai-agents-over-mcp) • [Rust API](#rust-api)
 
 </div>
 
@@ -26,6 +24,68 @@ Traditional version control compares files **line by line**. That works great fo
 2. Diffs and 3-way merges by **`(NodeId, PropertyKey)`** — even matching **ID-less SVG elements** by structural/geometry fingerprint so insertions never look like mass replacements.
 3. Never corrupts a file on conflict — conflicts are **first-class, non-blocking records** (`base`, `ours`, `theirs`) stored alongside a valid working document.
 4. Drops straight into **existing Git repositories** (`vgit git-diff`, `vgit install-git-driver`, `vgit clone`) or runs standalone across multi-file design folders.
+
+---
+
+## See It in Action
+
+### 1. Semantic 3-Way Merge on a Real Vector Logo ([`examples/vgit-logo/`](examples/vgit-logo/))
+
+A human designer and an AI agent edit the **exact same SVG logo** in parallel on two branches — touching different elements and properties:
+
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="examples/vgit-logo/base.svg" width="140" alt="Base logo"/><br/>
+      <strong>Base</strong><br/>
+      <code>base.svg</code>
+    </td>
+    <td align="center" width="25%">
+      <img src="examples/vgit-logo/main-human.svg" width="140" alt="Human branch"/><br/>
+      <strong><code>main</code> (Human)</strong><br/>
+      Thickens <code>shield-ring</code>, warms <code>core-gem</code> &amp; <code>merge-node</code>
+    </td>
+    <td align="center" width="25%">
+      <img src="examples/vgit-logo/ai-agent.svg" width="140" alt="AI agent branch"/><br/>
+      <strong><code>ai/v2</code> (Agent)</strong><br/>
+      Recolors <code>branch-left/right</code>, <code>tip-*</code> &amp; <code>spark</code>
+    </td>
+    <td align="center" width="25%">
+      <img src="examples/vgit-logo/merged.svg" width="140" alt="Merged logo"/><br/>
+      <strong>Merged Cleanly ✓</strong><br/>
+      Zero conflicts via <code>vgit</code>
+    </td>
+  </tr>
+</table>
+
+```sh
+vgit diff examples/vgit-logo/base.svg examples/vgit-logo/merged.svg
+```
+
+```text
+11 semantic changes (svg):
+  ~ node "bg-plate"     fill: #0F172A → #090F1E
+  ~ node "branch-left"  stroke: #64748B → #38BDF8
+  ~ node "branch-right" stroke: #475569 → #10B981
+  ~ node "core-gem"     fill: #3B82F6 → #F59E0B
+  ~ node "merge-node"   fill: #3B82F6 → #F59E0B  (r: 16 → 18)
+  ~ node "shield-ring"  stroke: #334155 → #E2E8F0  (stroke-width: 3 → 6)
+  ~ node "spark"        fill: #475569 → #A78BFA
+  ~ node "tip-left"     fill: #94A3B8 → #38BDF8
+  ~ node "tip-right"    fill: #64748B → #34D399
+```
+
+### 2. Interactive Offline Visual Diff (Swipe Slider + Onion Skin + Semantic Inspector)
+
+Run one command to inspect the exact same merge in a **100% offline, single-file HTML report** — drag the **Swipe Slider**, switch to **Side-by-Side** or **Onion Skin**, and click any semantic change to outline that exact SVG element:
+
+```sh
+vgit diff examples/vgit-logo/base.svg examples/vgit-logo/merged.svg --html diff.html
+```
+
+<div align="center">
+  <img src="docs/assets/vgit-diff-swipe.png" alt="vgit interactive offline HTML visual diff showing Swipe Slider splitting the vgit logo and Semantic Changes panel with color swatches" width="540"/>
+</div>
 
 ---
 
