@@ -1305,21 +1305,20 @@ fn sync_parent(path: &Path) -> Result<()> {
 }
 
 fn is_benign_directory_sync_error(error: &std::io::Error) -> bool {
-    if matches!(
+    let common = matches!(
         error.kind(),
         std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-    ) {
-        return true;
-    }
+    );
     #[cfg(windows)]
     {
-        if matches!(error.kind(), std::io::ErrorKind::PermissionDenied)
+        common
+            || matches!(error.kind(), std::io::ErrorKind::PermissionDenied)
             || matches!(error.raw_os_error(), Some(1 | 5 | 6 | 87))
-        {
-            return true;
-        }
     }
-    false
+    #[cfg(not(windows))]
+    {
+        common
+    }
 }
 
 fn now_unix() -> i64 {
