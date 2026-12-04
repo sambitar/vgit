@@ -438,19 +438,19 @@ pub(crate) fn status() -> Result<()> {
             Some(format) => format.id(),
             None => "unknown",
         };
+        let shown = display_rel(&path);
         match repo.read_working_graph(&path) {
             Ok((_, graph)) => match head_manifest.get(&path) {
                 Some(snapshot) => match repo.store.read_snapshot(*snapshot) {
                     Ok(head_graph) => {
                         let scene_diff = diff(&head_graph, &graph);
                         if scene_diff.is_empty() {
-                            println!("  clean     {} ({label})", path.display());
+                            println!("  clean     {shown} ({label})");
                         } else {
                             dirty = true;
                             dirty_changes += scene_diff.len();
                             println!(
-                                "  modified  {} ({label}, {} changes)",
-                                path.display(),
+                                "  modified  {shown} ({label}, {} changes)",
                                 scene_diff.len()
                             );
                             print_change_lines(&scene_diff, "      ");
@@ -458,25 +458,22 @@ pub(crate) fn status() -> Result<()> {
                     }
                     Err(error) => {
                         dirty = true;
-                        println!(
-                            "  unreadable HEAD snapshot for {}: {error:#}",
-                            path.display()
-                        );
+                        println!("  unreadable HEAD snapshot for {shown}: {error:#}");
                     }
                 },
                 None => {
                     dirty = true;
                     dirty_changes += 1;
-                    println!("  untracked {} ({label})", path.display());
+                    println!("  untracked {shown} ({label})");
                 }
             },
             Err(_) if !repo.root.join(&path).exists() => {
                 dirty = true;
-                println!("  missing   {} ({label})", path.display());
+                println!("  missing   {shown} ({label})");
             }
             Err(error) => {
                 dirty = true;
-                println!("  unparseable {} ({label}): {error:#}", path.display());
+                println!("  unparseable {shown} ({label}): {error:#}");
             }
         }
     }
@@ -1292,10 +1289,14 @@ fn normalize_lifecycle_paths(repo: &Repo, files: &[PathBuf]) -> Result<Vec<PathB
     Ok(paths.into_iter().collect())
 }
 
+fn display_rel(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn display_paths(paths: &[PathBuf]) -> String {
     paths
         .iter()
-        .map(|path| path.display().to_string())
+        .map(|path| display_rel(path))
         .collect::<Vec<_>>()
         .join(", ")
 }
