@@ -351,3 +351,91 @@ fn repository_layout_is_created_and_reopenable() {
     let reopened = Store::open(directory.path()).unwrap();
     assert!(reopened.oplog().unwrap().is_empty());
 }
+
+#[test]
+fn concurrent_multi_branch_commits_and_merges_preserve_all_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::init(directory.path()).unwrap());
+    let base = store
+        .commit_at("main", &scene("#111111"), "base", human(), 1)
+        .unwrap();
+
+    let branches = ["main", "ai/alpha", "ai/beta"];
+    for branch in &branches[1..] {
+        store.create_branch(branch, base).unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(6));
+    let mut handles = Vec::new();
+    for worker in 0..6 {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let branch = branches[worker % branches.len()].to_string();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut commits = Vec::new();
+            for step in 0..3 {
+                let color = format!("#{:02x}{:02x}{:02x}", worker * 35, step * 70, 180);
+                let hash = store
+                    .commit_at(
+                        &branch,
+                        &scene(&color),
+                        format!("worker {worker} step {step}"),
+                        human(),
+                        10 + (worker * 10 + step) as i64,
+                    )
+                    .unwrap();
+                commits.push((branch.clone(), hash));
+            }
+            commits
+        }));
+    }
+
+    let produced: Vec<(String, _)> = handles
+        .into_iter()
+        .flat_map(|handle| handle.join().unwrap())
+        .collect();
+    assert_eq!(produced.len(), 18);
+
+    // Every branch must reach every commit produced on it.
+    for branch in branches {
+        let tip = store.branch_commit(branch).unwrap().unwrap();
+        let mut reachable = Vec::new();
+        let mut queue = vec![tip];
+        while let Some(hash) = queue.pop() {
+            if reachable.contains(&hash) {
+                continue;
+            }
+            reachable.push(hash);
+            queue.extend(store.read_commit(hash).unwrap().parents);
+        }
+        for (b, hash) in &produced {
+            if b == branch {
+                assert!(
+                    reachable.contains(hash),
+                    "commit {hash} lost on branch {branch}"
+                );
+            }
+        }
+    }
+
+    // Merge both feature branches into main sequentially and confirm oplog integrity.
+    for (idx, branch) in branches[1..].iter().enumerate() {
+        let merged_scene = scene(if idx == 0 { "#22aa88" } else { "#8844ff" });
+        store
+            .merge_at(
+                "main",
+                branch,
+                &merged_scene,
+                format!("merge {branch}"),
+                human(),
+                200 + idx as i64,
+            )
+            .unwrap();
+    }
+
+    // 1 base + 2 branch creates + 18 commits + 2 merges = 23 oplog entries
+    assert_eq!(store.oplog().unwrap().len(), 23);
+    let reopened = Store::open(directory.path()).unwrap();
+    assert_eq!(reopened.oplog().unwrap().len(), 23);
+}
