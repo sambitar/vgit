@@ -1,4 +1,8 @@
-use vgit_core::{Author, AuthorKind, OperationKind, SceneGraph, SceneNode, Store};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Barrier};
+
+use vgit_core::{Author, AuthorKind, Manifest, OperationKind, SceneGraph, SceneNode, Store};
 
 fn scene(fill: &str) -> SceneGraph {
     let mut graph = SceneGraph::new("root", "group");
@@ -212,6 +216,74 @@ fn oplog_survives_reopen_and_undoes_last_operation() {
     store.undo_last().unwrap();
     assert_eq!(store.branch_commit("main").unwrap(), Some(first));
     assert_eq!(store.oplog().unwrap().len(), 1);
+}
+
+#[test]
+fn manifests_round_trip_in_multi_file_commits() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+    let first = store.write_snapshot(&scene("#ff0000")).unwrap();
+    let second = store.write_snapshot(&scene("#00ff00")).unwrap();
+    let manifest = Manifest::new(BTreeMap::from([
+        (PathBuf::from("a.svg"), first),
+        (PathBuf::from("nested/b.svg"), second),
+    ]));
+
+    let commit = store
+        .commit_manifest_at("main", &manifest, "multi", human(), 10)
+        .unwrap();
+    let stored = store.read_commit(commit).unwrap();
+    let tree = stored.tree.expect("manifest commit has a tree");
+    assert_eq!(store.read_manifest(tree).unwrap(), manifest);
+    assert_eq!(stored.snapshot, first);
+}
+
+#[test]
+fn concurrent_checkpoints_do_not_lose_updates() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::init(directory.path()).unwrap());
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for (index, fill) in ["#ff0000", "#0000ff"].into_iter().enumerate() {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            store
+                .commit_at(
+                    "main",
+                    &scene(fill),
+                    format!("concurrent {index}"),
+                    human(),
+                    100 + index as i64,
+                )
+                .unwrap()
+        }));
+    }
+    barrier.wait();
+    let commits: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+
+    let tip = store.branch_commit("main").unwrap().unwrap();
+    let mut reachable = Vec::new();
+    let mut queue = vec![tip];
+    while let Some(hash) = queue.pop() {
+        if reachable.contains(&hash) {
+            continue;
+        }
+        reachable.push(hash);
+        queue.extend(store.read_commit(hash).unwrap().parents);
+    }
+    for commit in &commits {
+        assert!(
+            reachable.contains(commit),
+            "concurrent commit {commit} was lost from branch history"
+        );
+    }
+    assert_eq!(store.oplog().unwrap().len(), 2);
+    assert!(store.vgit_path().join("lock").is_file());
 }
 
 #[test]

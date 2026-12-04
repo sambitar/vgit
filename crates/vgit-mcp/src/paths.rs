@@ -79,13 +79,6 @@ impl SafeRoot {
         Ok(resolved)
     }
 
-    pub(crate) fn relative_display(&self, path: &Path) -> String {
-        path.strip_prefix(&self.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-    }
-
     pub(crate) fn ensure_parent(&self, path: &Path) -> Result<()> {
         let Some(parent) = path.parent() else {
             return Ok(());

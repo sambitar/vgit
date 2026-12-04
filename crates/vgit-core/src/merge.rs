@@ -249,6 +249,13 @@ pub fn merge(base: &SceneGraph, ours: &SceneGraph, theirs: &SceneGraph) -> Resul
         ));
     }
 
+    let mut reconciled_ours = ours.clone();
+    let mut reconciled_theirs = theirs.clone();
+    crate::reconcile::reconcile_ids(base, &mut reconciled_ours)?;
+    crate::reconcile::reconcile_ids(base, &mut reconciled_theirs)?;
+    let ours = &reconciled_ours;
+    let theirs = &reconciled_theirs;
+
     let mut conflicts = Vec::new();
     let masked = deletion_mask(base, ours, theirs, &mut conflicts);
 

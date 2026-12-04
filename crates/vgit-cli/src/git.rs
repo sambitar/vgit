@@ -8,6 +8,85 @@ const DRIVER_NAME: &str = "vgit semantic merge driver";
 const DRIVER_COMMAND: &str = "vgit git-merge-driver %O %A %B";
 const GITATTRIBUTES_LINES: &[&str] = &["*.svg merge=vgit", "*.tokens.json merge=vgit"];
 
+#[derive(Clone, Debug)]
+pub(crate) struct GitRepo {
+    pub(crate) root: PathBuf,
+    pub(crate) git_dir: PathBuf,
+}
+
+impl GitRepo {
+    pub(crate) fn relative_path(&self, path: &Path) -> Result<PathBuf> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let canonical = fs::canonicalize(&absolute)
+            .with_context(|| format!("could not resolve {}", absolute.display()))?;
+        canonical
+            .strip_prefix(&self.root)
+            .map(Path::to_path_buf)
+            .map_err(|_| anyhow!("{} is outside the Git work tree", path.display()))
+    }
+
+    pub(crate) fn working_path(&self, relative: &Path) -> Result<PathBuf> {
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            bail!("invalid Git conflict path {}", relative.display());
+        }
+        let path = self.root.join(relative);
+        if path.exists() {
+            let canonical = fs::canonicalize(&path)?;
+            if !canonical.starts_with(&self.root) {
+                bail!("Git conflict path escapes the work tree");
+            }
+            Ok(canonical)
+        } else {
+            Ok(path)
+        }
+    }
+}
+
+pub(crate) fn discover_repo() -> Result<Option<GitRepo>> {
+    let root = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output();
+    let Ok(root) = root else {
+        return Ok(None);
+    };
+    if !root.status.success() {
+        return Ok(None);
+    }
+    let git_dir = Command::new("git")
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .context("could not run git rev-parse --absolute-git-dir")?;
+    if !git_dir.status.success() {
+        bail!(
+            "could not resolve the Git directory: {}",
+            String::from_utf8_lossy(&git_dir.stderr).trim()
+        );
+    }
+    let root = PathBuf::from(
+        String::from_utf8(root.stdout)
+            .context("git returned a non-UTF-8 repository path")?
+            .trim(),
+    );
+    let git_dir = PathBuf::from(
+        String::from_utf8(git_dir.stdout)
+            .context("git returned a non-UTF-8 Git directory path")?
+            .trim(),
+    );
+    Ok(Some(GitRepo {
+        root: fs::canonicalize(root).context("could not resolve Git work tree")?,
+        git_dir: fs::canonicalize(git_dir).context("could not resolve Git directory")?,
+    }))
+}
+
 pub(crate) fn repo_root() -> Result<PathBuf> {
     let output = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])

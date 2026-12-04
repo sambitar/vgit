@@ -28,6 +28,7 @@ pub mod error;
 pub mod graph;
 pub mod ids;
 pub mod merge;
+pub mod reconcile;
 pub mod store;
 pub mod value;
 
@@ -37,5 +38,9 @@ pub use error::{Error, Result};
 pub use graph::{SceneGraph, SceneNode};
 pub use ids::{BlobHash, NodeId};
 pub use merge::{Conflict, MergeResult, ResolutionChoice, merge};
-pub use store::{Author, AuthorKind, Commit, OperationKind, OplogEntry, Snapshot, Store};
+pub use reconcile::reconcile_ids;
+pub use store::{
+    Author, AuthorKind, Commit, Manifest, OperationKind, OplogEntry, RepoLock, Snapshot,
+    SnapshotHash, Store,
+};
 pub use value::PropValue;

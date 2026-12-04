@@ -1,4 +1,4 @@
-# vgit architecture (Milestone 3)
+# vgit architecture (Milestone 4)
 
 ## 1. SceneGraph: the universal IR
 
@@ -64,6 +64,11 @@ Adapters own format-specific identity and typing. The core never sees source tex
   become `Color`; direct significant text becomes the reserved `#text` property.
 - Namespace declarations are retained on the elements that declare them, so prefixed attributes
   round-trip through the format (not only the common `xlink` case).
+- Generated structural IDs remain deterministic for a single parse. Before semantic diff/merge,
+  `vgit_core::reconcile_ids` matches ID-less nodes across base/ours/theirs using tag, stable
+  geometry/path attributes, ancestor context, and sibling context. Existing nodes are re-keyed to
+  their base IDs and inserted nodes receive collision-free derived IDs. Fills, strokes, classes,
+  text, and other presentation data are excluded from fingerprints so recolors preserve identity.
 - Serialization is canonical, escaped, deterministic, and emits a valid SVG document plus an
   optional SVG preview.
 
@@ -87,7 +92,9 @@ Adapters own format-specific identity and typing. The core never sees source tex
 - `AssetChanged`
 - `NodeKindChanged` (an extra structural change needed for complete round trips)
 
-The diff walks the union of node IDs in sorted order, so output is deterministic.
+The diff walks the union of node IDs in sorted order, so output is deterministic. SVG targets are
+first reconciled against the base graph, so an inserted ID-less sibling appears as one
+`NodeAdded`, not as a cascade of replacements.
 
 ## 4. Three-way semantic merge
 
@@ -106,8 +113,9 @@ The diff walks the union of node IDs in sorted order, so output is deterministic
    - both changed it differently → keep **ours** in the graph and record a conflict.
    Assets and node kind use the same three-way rule.
 
-The returned graph is always validated and valid. It never contains conflict markers. Every
-conflict is a serializable record:
+Inputs are first reconciled by structural fingerprint for ID-less SVG nodes, then merged. The
+returned graph is always validated and valid. It never contains conflict markers. Every conflict is
+a serializable record:
 
 ```rust
 pub struct Conflict {
@@ -133,21 +141,36 @@ handed to an agent before every conflict is settled.
   blobs/<b3-hex>       BLAKE3-addressed bytes
   refs/heads/<name>    branch tip commit hash
   oplog.jsonl          one JSON record per reversible ref operation
+  lock                 advisory repository mutation lock
 ```
 
 - `put_blob` hash-deduplicates arbitrary bytes; reads verify the digest.
 - Snapshots wrap a `SceneGraph`; identical graphs produce one blob.
-- Commits reference a snapshot hash, zero or more parent commits, an `Author { kind: Human|Agent,
-  name }`, a Unix timestamp, and a message.
+- Multi-file commits reference a tree manifest:
+  `Manifest { files: BTreeMap<PathBuf, SnapshotHash> }`. The legacy `Commit::snapshot` field remains
+  populated with the first manifest snapshot, and commits without a tree are still readable as
+  single-file repositories.
+- Commits also carry zero or more parent commits, an `Author { kind: Human|Agent, name }`, a Unix
+  timestamp, and a message.
 - Branch refs are atomically replaced files. Nested names such as `feature/colors` are supported;
   names are validated against traversal and control characters.
 - The oplog records `commit`, `branch_create`, `branch_delete`, and `merge` operations with the
   affected branch, its before/after commit, and a timestamp.
 
-`undo_last()` restores the affected branch to its prior ref (or deletes it if it did not exist),
-then removes the oplog entry. Immutable blobs and commits remain, so undo is safe and repeatable
-for successive operations. This directly covers one-step undo of commits, branch creation or
-deletion, and merge commits.
+### Concurrency and durability
+
+- `Store::lock()` opens `.vgit/lock` and holds an OS advisory exclusive lock. In-process
+  acquisitions are serialized and re-entrant per thread, so a CLI/MCP operation can hold the
+  repository lock while nested store calls run.
+- Every branch advancement uses expected-head compare-and-swap. If the ref changed unexpectedly,
+  the operation fails with `ConcurrentModification` instead of silently losing an update.
+- Refs, config, merge state, and working files are written via unique temp file + atomic rename.
+  Oplog appends happen only while holding the repository lock and are synced before release.
+- `undo_last()` restores the affected branch to its prior ref (or deletes it if it did not exist)
+  using the same CAS check, then removes the oplog entry. Immutable blobs and commits remain, so
+  undo is safe and repeatable.
+- A multi-threaded test starts two simultaneous checkpoints and verifies both commits remain in the
+  final branch history.
 
 ## 6. HTML renderer (`vgit-html`)
 
@@ -176,31 +199,40 @@ The binary composes the core, adapters, and renderer without moving semantics in
 repository/config/merge-state layer lives in `vgit_mcp::repo` and is shared by the CLI and MCP
 server, so both always read and write the same state.
 
-vgit currently manages one tracked working file per repository. In addition to the core store, the
-CLI keeps:
+The CLI keeps multi-file state alongside the core store:
 
 ```text
-.vgit/config.json        current branch + tracked file + format
-.vgit/merge-state.json   merge inputs, unresolved workflow, resolution history
+.vgit/config.json        current branch + tracked_files: BTreeMap<PathBuf, Format>
+.vgit/merge-state.json   merge inputs, path-keyed unresolved conflicts, resolution history
+.vgit/lock               advisory mutation lock
 ```
+
+`Config` retains legacy `tracked_file`/`tracked_format` fields and derives `tracked_files` from
+them on open. Legacy commits without a manifest are read as a one-file manifest at the configured
+legacy path; the next checkpoint writes a true manifest tree.
 
 Commands map directly onto core operations:
 
-- `checkpoint` parses the file with the appropriate adapter and commits its semantic snapshot.
-- `switch` loads the branch snapshot and serializes it back to the tracked file.
-- `merge` finds a common commit ancestor, loads all three snapshots, runs the semantic merge, and
-  writes a valid provisional merge. A clean result creates a merge commit; otherwise it persists
-  the merge state and exits 1.
-- `resolve` replays prior choices onto a fresh merge of the immutable input commits, applies the
-  new `ours`/`theirs` choice, rewrites the working file, and commits automatically when the last
-  conflict is settled.
-- `undo` delegates to the core oplog and restores the working file when the current branch moved.
-- `diff` and `git-diff` emit human-readable summaries, JSON `SceneDiff` payloads, and/or
-  self-contained HTML.
+- `checkpoint <file...>` parses selected files, updates their snapshots in the prior manifest, and
+  commits the manifest. `--all` discovers supported SVG and token files. Other manifest entries are
+  preserved.
+- `switch` loads every file in the target manifest, atomically rewrites the working files, and
+  updates the active tracked-file map.
+- `merge` finds a common commit ancestor, loads all three manifests, and merges the union of file
+  paths. Present/present files use semantic node merge; add/add and modify/delete cases become
+  path-keyed file conflicts. A clean result creates a manifest merge commit; otherwise it writes
+  valid provisional files, persists merge state, and exits 1.
+- `resolve` replays prior choices onto a fresh deterministic merge of the immutable input commits,
+  applies the new `ours`/`theirs` choice for a node or file conflict, rewrites all resulting files,
+  and commits automatically when the last conflict is settled.
+- `undo` delegates to the core oplog and restores all working files from the restored manifest.
+- File-vs-file `diff` retains its direct `SceneDiff` output; directory diffs match relative paths
+  and emit per-file JSON plus an HTML index and reports.
 - `mcp` launches the stdio MCP server with `--repo` selecting the sandbox root.
 
 The CLI validates that branch tips have not moved while a conflict resolution is pending before it
-creates the final merge commit. A pending merge blocks checkpoint, switch, merge, and undo.
+creates the final merge commit. A pending merge blocks checkpoint, switch, merge, and undo. All
+mutating commands acquire `.vgit/lock` for the full read-merge-write sequence.
 
 ## 8. Git bridge
 
@@ -212,7 +244,13 @@ storage:
   diff, JSON, and HTML pipeline as standalone diffs.
 - `git-merge-driver` receives Git's `%O %A %B` files, detects the format from the `ours` path/content,
   performs the semantic merge, writes the merged document back to `%A`, and reports conflict exit
-  status 1 after writing a valid provisional result.
+  status 1 after writing a valid provisional result. On conflicts it records the original
+  base/ours/theirs documents and resolution list in `.git/vgit/merge-state.json`, keyed by the
+  work-tree-relative file path. Clean runs remove any stale entry for that path.
+- `vgit status` detects that path-keyed Git state before requiring `.vgit`, and `vgit resolve`
+  replays resolutions, rewrites the working file, and removes the state file when all recorded
+  conflicts are resolved. Drivers update this state under a `.git/vgit/lock` advisory lock and use
+  atomic rename writes.
 - `install-git-driver` sets `merge.vgit.name`, `merge.vgit.driver`, and appends `.gitattributes`
   rules for `*.svg` and `*.tokens.json`.
 - `clone` delegates transport to `git clone`, then installs the same local driver configuration in
@@ -234,7 +272,10 @@ vgit_diff    vgit_merge  vgit_cherry_pick_node  vgit_resolve_conflict  vgit_undo
 Each tool has an object JSON Schema with `additionalProperties: false`. Tool results include both
 machine-readable `structuredContent` and a JSON text content block; operational failures set
 `isError: true` instead of leaking logs onto stdout. Mutating checkpoints and merge commits use an
-Agent author.
+Agent author. Tool inputs and outputs are manifest-aware: status lists tracked files, checkpoint
+can target one file or all tracked files, diff accepts an optional file path and emits per-file
+results, merge/resolve use path-keyed conflicts, and cherry-pick accepts a file path when several
+are tracked.
 
 ### Path sandbox
 
@@ -252,21 +293,28 @@ names and node IDs never become filesystem paths.
 
 ### Agent operations
 
-- `vgit_diff` resolves branches, `HEAD`, full commit IDs, and unambiguous short hashes. It returns
-  the `SceneDiff` object and can serialize the two snapshots through the tracked adapter to write a
-  self-contained vgit-html report.
-- `vgit_merge` uses the same merge base and replayable merge-state format as the CLI. A clean result
-  creates a merge commit; conflicts leave a valid provisional document and indexed conflict records.
-- `vgit_cherry_pick_node` transplants one source subtree into the active graph, preserving the
-  active parent/position, validating the resulting tree, and committing only that change. With
-  `include_subtree: false`, only the node's own kind/properties/assets are copied.
-- `vgit_resolve_conflict` replays prior choices onto a fresh deterministic merge, applies
-  ours/theirs/custom JSON, rewrites the tracked file, and commits when the last conflict is cleared.
-- `vgit_undo` delegates to the core oplog and restores the tracked file when the current branch
+- `vgit_diff` resolves branches, `HEAD`, full commit IDs, and unambiguous short hashes. It compares
+  every manifest path or one requested path, returns per-file `SceneDiff` data, and writes either a
+  single report or an indexed report directory for multi-file diffs.
+- `vgit_merge` uses the same manifest merge base and replayable merge-state format as the CLI. A
+  clean result creates a merge commit; conflicts leave valid provisional files and path-keyed
+  indexed conflict records.
+- `vgit_cherry_pick_node` reconciles the selected source file against the active graph, transplants
+  one source subtree, preserves the active parent/position, validates the resulting tree, and
+  commits only that file change. With `include_subtree: false`, only the node's own
+  kind/properties/assets are copied. A `path` selects the file when multiple are tracked.
+- `vgit_resolve_conflict` replays prior choices onto a fresh deterministic multi-file merge, applies
+  ours/theirs/custom JSON for node conflicts or ours/theirs for file conflicts, rewrites all files,
+  and commits when the last conflict is cleared.
+- `vgit_undo` delegates to the core oplog and restores all working files when the current branch
   moves.
+
+All MCP mutations acquire the same `.vgit/lock` as the CLI. The config's tracked files and every
+manifest path are passed through the sandbox resolver before reads or writes.
 
 ## 10. Boundaries
 
-Milestone 3 has no network listener and no UI. `vgit-html` is a pure renderer, the CLI owns Git
-process interactions, and the MCP server owns JSON-RPC and its filesystem sandbox. Semantic rules
-remain in `vgit-core`; format identity remains in `vgit-adapters`.
+Milestone 4 has no network listener and no UI. `vgit-html` is a pure renderer, the CLI owns Git
+process and conflict-state interactions, and the MCP server owns JSON-RPC and its filesystem
+sandbox. Semantic rules, manifests, locking, and reconciliation remain in `vgit-core`; format
+identity remains in `vgit-adapters`.

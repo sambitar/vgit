@@ -70,7 +70,26 @@ impl SceneDiff {
 ///
 /// The function expects validated graphs. It never compares serialized lines;
 /// node identity comes from [`NodeId`] and property identity from property keys.
+///
+/// SVG nodes without explicit ids are reconciled against the base graph before
+/// comparison so insertion of a sibling does not shift every following node's
+/// structural id.
 pub fn diff(base: &SceneGraph, target: &SceneGraph) -> SceneDiff {
+    let reconciled = if base.root == target.root
+        && base.root_node().kind == "svg"
+        && target.root_node().kind == "svg"
+    {
+        let mut graph = target.clone();
+        if crate::reconcile::reconcile_ids(base, &mut graph).is_ok() {
+            Some(graph)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let target = reconciled.as_ref().unwrap_or(target);
+
     let mut changes = Vec::new();
     let ids: BTreeSet<&NodeId> = base.nodes.keys().chain(target.nodes.keys()).collect();
 

@@ -2,47 +2,62 @@
 
 # vgit
 
-**Visual semantic version control for scenes, SVGs, design tokens, and AI agents.**
+**Semantic version control for visual & structured assets — SVGs, W3C design tokens, creative tools, and AI agents.**
 
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MCP Ready](https://img.shields.io/badge/MCP-10%20agent%20tools-purple.svg)](#ai-agents-over-mcp)
 [![Offline HTML Diff](https://img.shields.io/badge/visual%20diff-zero--CDN%20HTML-brightgreen.svg)](#interactive-offline-visual-diffs)
 
-[Why vgit](#why-vgit) • [Features](#key-features) • [Architecture](#architecture) • [Quickstart](#quickstart) • [AI Agents (MCP)](#ai-agents-over-mcp) • [Rust API](#rust-api)
+[Why vgit](#why-vgit) • [Who It's For](#who-its-for) • [Features](#key-features) • [Quickstart](#quickstart) • [AI Agents (MCP)](#ai-agents-over-mcp) • [Rust API](#rust-api)
+
+<br/>
+
+<img src="docs/assets/vgit-overview.svg" alt="vgit Semantic 3-Way Merge Overview" width="100%"/>
 
 </div>
 
 ---
 
-**`vgit`** compares and merges visual artifacts by **structure and intent** instead of by text line. It parses scenes into a universal `SceneGraph`, runs three-way semantic diffs and merges by stable node identity (`NodeId` + property key), deduplicates objects and binary blobs in a BLAKE3 content-addressed store, and generates self-contained interactive visual diff reports.
+Traditional version control compares files **line by line**. That works great for source code — and falls apart on visual assets. Moving one SVG group shifts dozens of lines, editing two properties on the same JSON token triggers a text conflict, and `<<<<<<< HEAD` markers corrupt the file completely.
 
-Conflicts are **first-class, non-blocking records** — so humans and AI agents can inspect and resolve them without `<<<<<<< HEAD` markers ever corrupting a design file.
+**`vgit`** understands **structure and intent**:
+1. Parses visual & structured files into a universal **`SceneGraph`** (`NodeId`, hierarchy, typed properties, content-addressed assets).
+2. Diffs and 3-way merges by **`(NodeId, PropertyKey)`** — even matching **ID-less SVG elements** by structural/geometry fingerprint so insertions never look like mass replacements.
+3. Never corrupts a file on conflict — conflicts are **first-class, non-blocking records** (`base`, `ours`, `theirs`) stored alongside a valid working document.
+4. Drops straight into **existing Git repositories** (`vgit git-diff`, `vgit install-git-driver`, `vgit clone`) or runs standalone across multi-file design folders.
 
 ---
 
 ## Why vgit?
 
-| Capability | Plain Git | Cloud Design Tools | **`vgit`** |
-| :--- | :--- | :--- | :--- |
-| **Diff granularity** | Line-by-line text | None (manual inspection) | **Semantic `(NodeId, PropKey)`** (`PropChanged`, `NodeMoved`, `NodeReordered`) |
-| **Branching & merging** | Breaks JSON/SVG across shifted lines | Linear history; dead "Duplicate" copies | **True 3-way semantic merge** across branches |
-| **Merge conflicts** | `<<<<<<< HEAD` corrupts the file | Last-write-wins / overwrites | **Non-blocking first-class conflicts** stored cleanly alongside a valid document |
-| **Visual inspection** | Raw XML / unreadable JSON | Cloud-locked preview | **Offline single-file HTML diff** (Side-by-Side, Swipe Slider, Onion-Skin) |
-| **Rollbacks** | Manual reflog gymnastics | Basic checkpoints | **Global `oplog` (`vgit undo`)** across commits, branches, and merges |
-| **Existing Git repos** | Native | Not compatible | **Drop-in `git-diff`, `git-merge-driver`, and `vgit clone`** |
-| **AI agent safety** | Agents overwrite live files | Risky direct canvas edits | **Sandboxed stdio MCP server** with per-node cherry-picking (`vgit_cherry_pick_node`) |
+| Capability | Plain Git | **`vgit`** |
+| :--- | :--- | :--- |
+| **Diff granularity** | Line-by-line text (`+` / `-`) | **Semantic `(NodeId, PropKey)`** (`PropChanged`, `NodeMoved`, `NodeReordered`, `AssetChanged`) |
+| **ID-less SVG edits** | Inserted elements shift lines & break diffs | **Structural fingerprint matching** recognizes shifted elements as additions, not replacements |
+| **3-way merge** | Adjacent lines collide | **Auto-merges** disjoint nodes *and* different properties on the same node |
+| **Merge conflicts** | `<<<<<<< HEAD` corrupts SVG/JSON | **Non-blocking `Conflict` records** — working files stay valid and resolvable via `vgit resolve` |
+| **Visual review** | Raw XML / JSON text | **Offline single-file HTML diff** (Side-by-Side, Swipe Slider, Onion-Skin + color swatches) |
+| **Multi-agent safety** | Concurrent writes race or clobber | **Advisory repo lock + `expected_head` CAS** + atomic writes + global `oplog` (`vgit undo`) |
+| **AI agent tooling** | No node-level semantics | **Sandboxed stdio MCP (`vgit mcp`)** with `Agent` vs `Human` history & `vgit_cherry_pick_node` |
+
+---
+
+## Who It's For
+
+- **Design Systems & Frontend Teams** — Keep `*.svg` icons, illustrations, and `*.tokens.json` inside your normal Git/GitHub repo, review PRs with interactive **Swipe Slider HTML diffs**, and eliminate messy SVG/JSON merge conflicts.
+- **AI Coding & Design Agents** — Let agents explore on isolated branches (`ai/hero-v2`), compare changes visually, cherry-pick a single redesigned `NodeId`, or roll back any step with `vgit undo` — safely protected by repository locking and compare-and-swap head checks.
+- **Creative Tool & Engine Builders** — Embed [`vgit-core`](crates/vgit-core) directly in your Rust app or editor by implementing one trait (`SceneAdapter`) to get semantic diff, 3-way merge, BLAKE3 asset deduplication, and non-blocking conflicts out of the box.
 
 ---
 
 ## Key Features
 
-- **Semantic Three-Way Merge (`(NodeId, PropKey)`)** — Disjoint node edits and even edits to *different properties on the same node* (e.g. `fill` on `main` + `stroke` on `feature`) auto-merge with zero conflicts.
-- **First-Class Non-Blocking Conflicts** — Conflicting edits write a valid provisional document immediately and record typed `Conflict` entries (`base`, `ours`, `theirs`) for resolution via `ours`, `theirs`, or a custom value.
-- **Interactive Offline Visual Diffs (`vgit-html`)** — Zero-CDN, zero-network single-file HTML output with **Side-by-Side**, **Swipe Slider**, and **Onion-Skin** modes, searchable/filterable change lists, inline color swatches, click-to-highlight SVG IDs, XSS sanitization, and structured fallback tables for W3C Design Tokens.
-- **Drop-In Git Bridge** — Visually diff any Git history with `vgit git-diff`, install semantic merging into any existing repository with `vgit install-git-driver`, or clone open-source visual repos pre-wired with `vgit clone`.
-- **Sandboxed AI Agent MCP (`vgit mcp`)** — 10 JSON-RPC tools over stdio (`vgit_status`, `vgit_log`, `vgit_branch`, `vgit_switch`, `vgit_checkpoint`, `vgit_diff`, `vgit_merge`, `vgit_cherry_pick_node`, `vgit_resolve_conflict`, `vgit_undo`) with strict canonical path containment against traversal and symlink escapes.
-- **BLAKE3 Store & Global Undo** — Content-addressed snapshots and blobs deduplicate unchanged nodes/assets across branches, backed by an append-only `oplog.jsonl` so `vgit undo` cleanly reverses commits, branches, and merges.
+- **Multi-File Repositories & Git Compatibility** — Track entire design folders (`hero.svg`, `icons.svg`, `tokens.json`) with `vgit checkpoint --all`, or wire `vgit` into any existing Git repo via `vgit install-git-driver` and `vgit clone`.
+- **Unified Conflict Resolution** — Whether a conflict comes from `vgit merge` or `git merge` (via `vgit git-merge-driver`), `vgit status` and `vgit resolve` share the exact same structured resolution flow.
+- **Fingerprint Identity Reconciliation** — Even when SVGs omit `id="..."` attributes, `vgit` matches moved or shifted elements by tag, geometry/path, and neighbor context before diffing and merging.
+- **Interactive Offline Visual Diffs (`vgit-html`)** — Zero-CDN single-file HTML report with **Side-by-Side**, **Swipe Slider**, and **Onion-Skin** modes, searchable/filterable change panels, inline color swatches, click-to-highlight IDs, XSS SVG sanitization, and structured token diff tables.
+- **Concurrency-Safe BLAKE3 Store & `oplog`** — Content-addressed snapshots and blobs deduplicate assets across branches, guarded by `.vgit/lock`, atomic writes, and `expected_head` CAS.
 
 ---
 
@@ -51,21 +66,21 @@ Conflicts are **first-class, non-blocking records** — so humans and AI agents 
 ```mermaid
 flowchart LR
     subgraph Adapters["Format Adapters (SceneAdapter)"]
-        SVG["SVG Adapter"]
+        SVG["SVG Adapter + Fingerprint Reconciliation"]
         TOK["JSON / W3C Tokens Adapter"]
-        CUSTOM["Custom App / Engine Adapters"]
+        CUSTOM["Your App / Engine Adapter"]
     end
 
     subgraph Core["vgit-core"]
         IR["Universal SceneGraph IR"]
-        DIFF["Semantic Diff & 3-Way Merge"]
-        STORE["BLAKE3 Object Store + Oplog"]
+        DIFF["3-Way Semantic Diff & Merge"]
+        STORE["BLAKE3 Store + Lock/CAS + Oplog"]
         IR --> DIFF --> STORE
     end
 
-    subgraph Interfaces["Surfaces"]
+    subgraph Surfaces["Tools & Integrations"]
         HTML["vgit-html (Offline Swipe / Onion-Skin Diff)"]
-        CLI["vgit-cli (Standalone VCS + Git Bridge)"]
+        CLI["vgit-cli (Multi-File VCS + Git Bridge)"]
         MCP["vgit-mcp (Sandboxed AI Agent Server)"]
     end
 
@@ -77,7 +92,7 @@ flowchart LR
     Core --> MCP
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for full details on the `SceneGraph` IR, merge conflict model, `.vgit/` storage format, HTML sanitizer, Git driver integration, and MCP security boundary.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for full details on the `SceneGraph` IR, fingerprint reconciliation, conflict model, `.vgit/` storage format, HTML sanitizer, Git driver, and MCP security boundary.
 
 ---
 
@@ -99,41 +114,29 @@ cargo build --release -p vgit-cli
 
 ## Quickstart
 
-### 1. Use in Any Existing Git Repository Today
+### 1. Drop Into Any Existing Git Repo (30 Seconds)
 
-No repository migration required — `vgit` works alongside standard Git right away:
+Keep using `git` as usual — let `vgit` handle visual diffs and semantic merges:
 
 ```sh
-# Generate an interactive offline HTML visual diff directly from Git history
-vgit git-diff HEAD~1 HEAD scene.svg --html git-diff.html
+# Visually diff any SVG or design token file in Git history (opens offline HTML report)
+vgit git-diff HEAD~1 HEAD assets/logo.svg --html diff.html
 vgit git-diff main feature design/tokens.tokens.json --json
 
-# Install semantic 3-way merging for *.svg and *.tokens.json in your current Git repo
+# Enable semantic 3-way merging for *.svg and *.tokens.json in your Git repo
 vgit install-git-driver
 
-# Or clone an existing Git repo with the semantic merge driver pre-configured
+# Or clone any Git repo with the semantic merge driver pre-wired
 vgit clone https://github.com/acme/design-system.git
 ```
 
-`vgit install-git-driver` configures local Git settings and `.gitattributes`:
-
-```text
-merge.vgit.name = vgit semantic merge driver
-merge.vgit.driver = vgit git-merge-driver %O %A %B
-```
-
-```text
-*.svg merge=vgit
-*.tokens.json merge=vgit
-```
-
-During `git merge` or `git pull`, `vgit git-merge-driver` performs a semantic three-way merge, always writes a valid merged document, and exits `0` on clean merge or `1` with a conflict summary when unresolved semantic conflicts remain.
+If `git merge` hits a semantic conflict, `vgit git-merge-driver` keeps the file valid, exits `1`, and records the conflict so you can inspect and resolve it cleanly with `vgit status` and `vgit resolve`.
 
 ---
 
 ### 2. Interactive Offline Visual Diffs
 
-Compare any two SVG or W3C Design Token JSON files:
+Compare any two files or directories:
 
 ```sh
 vgit diff before.svg after.svg --html diff.html
@@ -141,62 +144,54 @@ vgit diff before.tokens.json after.tokens.json --html tokens.html
 vgit diff before.svg after.svg --json
 ```
 
-The generated HTML works completely offline (inline CSS & JS, zero external requests) and provides:
-
+The generated HTML requires **zero internet or CDN** and includes:
 - **Side by Side**, **Swipe Slider** (draggable divider), and **Onion Skin** (opacity slider)
-- Filterable and searchable semantic change panel
-- Inline color swatches for color properties and hex values
-- Click-to-highlight matching SVG `id` elements across both previews
-- Automatic structured key-path diff table fallback for JSON / W3C Design Tokens
+- Searchable & filterable semantic change list (`Added`, `Removed`, `Moved`, `Reordered`, `Property`, `Asset`, `Conflict`)
+- Inline color swatches and click-to-highlight matching SVG elements
 
 ---
 
-### 3. Standalone Semantic VCS
+### 3. Standalone Multi-File Semantic VCS
 
-`vgit` tracks a working visual file inside `.vgit/` using semantic snapshots instead of text diffs:
+Track one or more visual files in a folder with `Human` / `Agent` attribution and instant undo:
 
 ```sh
-mkdir scene-demo && cd scene-demo
-# add scene.svg...
+mkdir design-kit && cd design-kit
+# add hero.svg, icons.svg, tokens.json...
 
 vgit init
-vgit checkpoint scene.svg -m "initial scene"
+vgit checkpoint --all -m "initial kit"
 
-vgit branch feature
-vgit switch feature
-# edit scene.svg...
-vgit checkpoint scene.svg -m "feature edit" --author agent
+vgit branch ai/dark-refresh
+vgit switch ai/dark-refresh
+# edit hero.svg and tokens.json...
+vgit checkpoint --all -m "refresh palette" --author agent
 
 vgit switch main
-# edit scene.svg...
-vgit checkpoint scene.svg -m "main edit"
+# edit hero.svg border...
+vgit checkpoint hero.svg -m "thicker card border"
 
-vgit merge feature
+vgit merge ai/dark-refresh
 vgit status
 vgit log
 vgit undo
 ```
 
-When a merge encounters a conflict, `vgit` writes a valid provisional file (using `ours`), exits with status `1`, and records structured conflicts in `.vgit/merge-state.json`:
+When a conflict occurs, `vgit` keeps every file valid and lets you resolve conflicts by index:
 
 ```sh
-vgit merge feature
-# conflict [0]: node "box", field "prop:fill"
-vgit resolve 0 --theirs
 vgit status
+# [0] hero.svg :: node "badge" field "prop:fill" (ours: #8B5CF6, theirs: #EF4444)
+vgit resolve 0 --theirs
 ```
-
-Resolving the final conflict completes the merge commit, and `vgit undo` reverses any latest commit, branch, or merge operation via the oplog.
 
 ---
 
 ### 4. AI Agents over MCP
 
-`vgit mcp` runs a stdio Model Context Protocol server locked to a single initialized `vgit` repository. All file arguments are canonicalized and rejected if they contain `..`, point outside the repo, or escape via symlinks.
+`vgit mcp` runs a stdio Model Context Protocol server locked to a single repository. All paths are canonicalized and rejected if they contain `..`, point outside the repo, or escape through symlinks.
 
-#### Client Configuration (Claude Code / Cursor / Antigravity)
-
-Add to `.mcp.json` or `.cursor/mcp.json`:
+#### Client Config (Claude Code / Cursor / Antigravity)
 
 ```json
 {
@@ -209,52 +204,39 @@ Add to `.mcp.json` or `.cursor/mcp.json`:
 }
 ```
 
-#### Exposed Agent Tools (10)
+#### Exposed Tools (10)
 
 | Tool | Purpose |
 | :--- | :--- |
-| `vgit_status` | Active branch, head commit, and unresolved conflicts |
+| `vgit_status` | Active branch, tracked files, head commit, and unresolved conflicts |
 | `vgit_log` | Commit history tagged with `Human` or `Agent` author |
 | `vgit_branch` | List or create exploration branches (e.g. `ai/hero-v2`) |
-| `vgit_switch` | Switch branches and restore the tracked working file |
-| `vgit_checkpoint` | Snapshot the tracked visual file (`Agent` authored) |
+| `vgit_switch` | Switch branches and restore tracked working files |
+| `vgit_checkpoint` | Snapshot one or more tracked files (`Agent` authored) |
 | `vgit_diff` | Emit semantic `SceneDiff` JSON + optional offline HTML report |
 | `vgit_merge` | Semantic 3-way merge returning clean commit or indexed conflicts |
 | `vgit_cherry_pick_node` | Selectively apply one `NodeId` (or subtree) from another branch |
 | `vgit_resolve_conflict` | Resolve an indexed conflict (`ours`, `theirs`, or custom value) |
-| `vgit_undo` | Revert the latest operation via the oplog |
-
-Example exploration flow:
-
-```text
-1. vgit_branch { "name": "ai/hero-v2" }
-2. vgit_switch { "branch": "ai/hero-v2" }
-3. edit the SVG, then vgit_checkpoint { "message": "redesign hero" }
-4. vgit_diff { "from": "main", "to": "ai/hero-v2", "html_out": "reports/hero.html" }
-5. vgit_cherry_pick_node { "branch": "ai/hero-v2", "node_id": "header", "include_subtree": true }
-6. vgit_merge { "branch": "ai/hero-v2" }
-7. vgit_resolve_conflict { "index": 0, "resolution": "custom", "value": "#0057ff" }
-8. vgit_undo
-```
+| `vgit_undo` | Revert the latest operation via the `oplog` |
 
 ---
 
 ## Rust API
 
-Embed semantic diff, merge, and content-addressed storage directly in any Rust application:
+Embed semantic diff, 3-way merge, and BLAKE3 storage in any Rust tool or editor:
 
 ```rust
-use vgit_core::{merge, Author, NodeId, SceneGraph, SceneNode, Store};
+use vgit_core::{merge, Author, NodeId, PropValue, SceneGraph, SceneNode, Store};
 
 fn main() -> Result<(), vgit_core::Error> {
     let mut base = SceneGraph::new("root", "group");
     base.add_child(&NodeId::from("root"), SceneNode::new("box", "rect"))?;
 
     let mut ours = base.clone();
-    ours.set_prop(&NodeId::from("box"), "fill", vgit_core::PropValue::color("#ff0000"))?;
+    ours.set_prop(&NodeId::from("box"), "fill", PropValue::color("#ff0000"))?;
 
     let mut theirs = base.clone();
-    theirs.set_prop(&NodeId::from("box"), "stroke", vgit_core::PropValue::color("#0000ff"))?;
+    theirs.set_prop(&NodeId::from("box"), "stroke", PropValue::color("#0000ff"))?;
 
     let merged = merge(&base, &ours, &theirs)?;
     assert!(!merged.has_conflicts());
@@ -266,7 +248,7 @@ fn main() -> Result<(), vgit_core::Error> {
 }
 ```
 
-Custom formats only need to implement `SceneAdapter` in `vgit-core`, and `vgit_html::render` converts two documents, a `SceneDiff`, and conflicts into a standalone diff page.
+Implement `SceneAdapter` to plug in any custom format, and call `vgit_html::render` to generate standalone visual diff reports.
 
 ---
 
@@ -274,36 +256,21 @@ Custom formats only need to implement `SceneAdapter` in `vgit-core`, and `vgit_h
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`vgit-core`](crates/vgit-core) | `SceneGraph` IR, `SceneAdapter` trait, semantic diff/merge, BLAKE3 store, `oplog` |
-| [`vgit-adapters`](crates/vgit-adapters) | Built-in SVG and JSON / W3C Design Tokens adapters |
+| [`vgit-core`](crates/vgit-core) | `SceneGraph` IR, `SceneAdapter` trait, semantic diff/merge, fingerprint reconciliation, BLAKE3 store with lock/CAS, `oplog` |
+| [`vgit-adapters`](crates/vgit-adapters) | SVG adapter (with ID-less fingerprint matching) and JSON / W3C Design Tokens adapter |
 | [`vgit-html`](crates/vgit-html) | Self-contained, XSS-sanitized interactive visual diff HTML renderer |
-| [`vgit-cli`](crates/vgit-cli) | `vgit` binary, standalone VCS commands, Git diff/merge bridge, MCP launcher |
-| [`vgit-mcp`](crates/vgit-mcp) | Sandboxed stdio MCP server for AI design & coding agents |
-
----
-
-## Repository Layout (`.vgit/`)
-
-```text
-.vgit/
-  blobs/<blake3-hex>   Deduplicated raw blobs, snapshots, and commit objects
-  refs/heads/<branch>  Branch tip commit hashes
-  oplog.jsonl          Reversible commit / branch / merge operation log
-  config.json          Current branch and tracked working file
-  merge-state.json     Active unresolved conflict state (when present)
-```
+| [`vgit-cli`](crates/vgit-cli) | `vgit` binary, multi-file VCS commands, Git diff/merge bridge, MCP launcher |
+| [`vgit-mcp`](crates/vgit-mcp) | Sandboxed stdio MCP server for AI agents |
 
 ---
 
 ## Verification
 
-Run the full workspace test suite:
-
 ```sh
 cargo test --workspace
 ```
 
-Tests cover graph invariants, deterministic canonical serialization, typed diffs, 3-way semantic merges and randomized fuzzing, non-blocking conflicts and resolution, BLAKE3 deduplication, `oplog` undo, SVG and W3C Design Token round-trips, HTML rendering and SVG XSS sanitization, full CLI lifecycles, Git merge-driver exit codes, `git-diff` against Git repositories, `vgit clone` wiring, and MCP JSON-RPC workflows with path-traversal and symlink-escape rejection.
+All **104 workspace tests** cover graph invariants, deterministic canonicalization, typed diffs, 3-way merges and fuzzing, non-blocking conflicts, BLAKE3 dedupe, concurrent checkpoint CAS/locking, ID-less SVG fingerprint reconciliation, multi-file manifests, offline HTML rendering & sanitization, Git merge-driver integration, and MCP JSON-RPC security.
 
 ---
 

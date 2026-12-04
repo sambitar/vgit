@@ -1,18 +1,19 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
 use vgit_core::{
-    Author, AuthorKind, Conflict, OperationKind, PropValue, ResolutionChoice, SceneDiff, diff,
-    merge as semantic_merge,
+    Author, AuthorKind, Manifest, OperationKind, PropValue, ResolutionChoice, SceneDiff, diff,
 };
 use vgit_html::render_with_title;
 
 use crate::git;
+use crate::git_state;
 use vgit_mcp::repo::{
-    Format, MergeState, Repo, StoredResolution, find_merge_base, parse_document, read_document,
-    short_hash,
+    FileConflict, Format, MergeState, Repo, StoredResolution, find_merge_base, is_visual_file,
+    parse_document, read_document, short_hash,
 };
 
 pub(crate) fn init() -> Result<()> {
@@ -25,30 +26,79 @@ pub(crate) fn init() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn checkpoint(file: &Path, message: &str, author: Author) -> Result<()> {
+pub(crate) fn checkpoint(
+    files: &[PathBuf],
+    all: bool,
+    message: &str,
+    author: Author,
+) -> Result<()> {
     if message.trim().is_empty() {
         bail!("checkpoint message must not be empty");
     }
+    if all && !files.is_empty() {
+        bail!("use either explicit files or --all, not both");
+    }
     let mut repo = Repo::open()?;
+    let _lock = repo.lock()?;
+    repo.reload_config()?;
     repo.ensure_no_pending_merge()?;
-    let (format, graph, _) = read_document(file)?;
     let branch = repo.config.head.clone();
-    let commit = repo.store.commit(&branch, &graph, message, author)?;
-    repo.config.tracked_file = Some(file.to_path_buf());
-    repo.config.tracked_format = Some(format);
+    let previous = repo.store.branch_commit(&branch)?;
+    let mut manifest_files = match previous {
+        Some(commit) => repo.manifest_at_commit(commit, None)?.files,
+        None => BTreeMap::new(),
+    };
+
+    let target_paths: Vec<PathBuf> = if all {
+        let discovered = repo.discover_visual_files()?;
+        if discovered.is_empty() {
+            bail!("no supported SVG or token files found");
+        }
+        discovered
+    } else {
+        if files.is_empty() {
+            bail!("provide at least one file or use --all");
+        }
+        let mut unique = BTreeSet::new();
+        for file in files {
+            let absolute = repo.resolve_repo_path(file, true)?;
+            unique.insert(repo.normalize_manifest_path(&absolute)?);
+        }
+        unique.into_iter().collect()
+    };
+
+    let mut formats = repo.config.tracked_files.clone();
+    for path in &target_paths {
+        let (format, graph) = repo.read_working_graph(path)?;
+        manifest_files.insert(path.clone(), repo.store.write_snapshot(&graph)?);
+        formats.insert(path.clone(), format);
+    }
+    ensure_manifest_formats(&repo, &manifest_files, &mut formats);
+    let manifest = Manifest::new(manifest_files);
+    let commit = repo
+        .store
+        .commit_manifest_at(&branch, &manifest, message, author, now_unix())?;
+    repo.set_tracked_files(formats);
     repo.save_config()?;
+
     println!(
         "[{} {}] {}",
         branch,
         short_hash(commit),
         message.lines().next().unwrap_or(message)
     );
+    for path in &target_paths {
+        println!("  {}", path.display());
+    }
     Ok(())
 }
 
 pub(crate) fn branch(name: Option<&str>) -> Result<()> {
     let repo = Repo::open()?;
     if let Some(name) = name {
+        let _lock = repo.lock()?;
+        let mut repo = repo;
+        repo.reload_config()?;
         repo.ensure_no_pending_merge()?;
         let commit = repo
             .store
@@ -78,19 +128,24 @@ pub(crate) fn branch(name: Option<&str>) -> Result<()> {
 
 pub(crate) fn switch(branch: &str) -> Result<()> {
     let mut repo = Repo::open()?;
+    let _lock = repo.lock()?;
+    repo.reload_config()?;
     repo.ensure_no_pending_merge()?;
     let commit = repo
         .store
         .branch_commit(branch)?
         .ok_or_else(|| anyhow!("branch '{branch}' does not exist or has no commits"))?;
-    if repo.tracked_path().is_none() {
-        bail!("no tracked file; checkpoint a file before switching branches");
-    }
-    let graph = repo.graph_at_commit(commit)?;
-    repo.write_tracked(&graph)?;
+    let graphs = repo.graphs_at_commit(commit, None)?;
+    repo.write_working_files(&graphs)?;
+    let mut formats = repo.config.tracked_files.clone();
+    ensure_graph_formats(&repo, &graphs, &mut formats);
+    repo.set_tracked_files(formats);
     repo.config.head = branch.to_owned();
     repo.save_config()?;
     println!("Switched to branch '{branch}' ({})", short_hash(commit));
+    for path in graphs.keys() {
+        println!("  {}", path.display());
+    }
     Ok(())
 }
 
@@ -142,6 +197,16 @@ pub(crate) fn log() -> Result<()> {
 }
 
 pub(crate) fn status() -> Result<()> {
+    if git_state::has_pending()? {
+        return git_state::print_status();
+    }
+    let vgit_exists = std::env::current_dir()?.join(".vgit").is_dir();
+    if !vgit_exists && git::discover_repo()?.is_some() {
+        println!("No structured Git merge conflicts recorded.");
+        println!("No vgit repository in this directory; run `vgit init` for semantic VCS.");
+        return Ok(());
+    }
+
     let repo = Repo::open()?;
     let head = repo.config.head.clone();
 
@@ -150,13 +215,12 @@ pub(crate) fn status() -> Result<()> {
             "Merge in progress: '{}' into '{}'",
             state.target_branch, state.branch
         );
-        println!("Tracked file: {}", state.tracked_file.display());
-        let result = repo.recompute_merge_state(&state)?;
+        let result = repo.compute_merge_state(&state)?;
         if result.conflicts.is_empty() {
             println!("No unresolved conflicts remain; the merge is ready to finalize.");
         } else {
             println!("Unresolved conflicts: {}", result.conflicts.len());
-            print_conflict_list(&result.conflicts);
+            print_conflict_list_stdout(&result.conflicts);
             println!("Resolve with `vgit resolve <index> --ours|--theirs`.");
         }
         return Ok(());
@@ -169,56 +233,88 @@ pub(crate) fn status() -> Result<()> {
         println!("HEAD: (no commits)");
     }
 
-    let Some(tracked_path) = repo.tracked_path() else {
-        println!("No tracked file. Run `vgit checkpoint <file> -m <message>`.");
-        return Ok(());
+    let head_manifest = match repo.store.branch_commit(&head)? {
+        Some(commit) => repo.manifest_at_commit(commit, None)?.files,
+        None => BTreeMap::new(),
     };
-    println!("Tracked file: {}", tracked_path.display());
-
-    if !tracked_path.is_file() {
-        println!("Working file is missing; the branch snapshot still exists.");
+    let mut paths: BTreeSet<PathBuf> = repo.config.tracked_files.keys().cloned().collect();
+    paths.extend(head_manifest.keys().cloned());
+    if paths.is_empty() {
+        println!("No tracked files. Run `vgit checkpoint <file...> -m <message>`.");
         return Ok(());
     }
 
-    let Some(head_commit) = repo.store.branch_commit(&head)? else {
-        println!("Working file is untracked on this branch.");
-        return Ok(());
-    };
-
-    let (format, graph, _) = match read_document(&tracked_path) {
-        Ok(document) => document,
-        Err(error) => {
-            println!("Working file could not be parsed: {error:#}");
-            return Ok(());
+    let mut dirty = false;
+    let mut dirty_changes = 0usize;
+    for path in paths {
+        let format = repo.format_for_path(&path);
+        let label = match format {
+            Some(format) => format.id(),
+            None => "unknown",
+        };
+        match repo.read_working_graph(&path) {
+            Ok((_, graph)) => match head_manifest.get(&path) {
+                Some(snapshot) => match repo.store.read_snapshot(*snapshot) {
+                    Ok(head_graph) => {
+                        let scene_diff = diff(&head_graph, &graph);
+                        if scene_diff.is_empty() {
+                            println!("  clean     {} ({label})", path.display());
+                        } else {
+                            dirty = true;
+                            dirty_changes += scene_diff.len();
+                            println!(
+                                "  modified  {} ({label}, {} changes)",
+                                path.display(),
+                                scene_diff.len()
+                            );
+                            print_change_lines(&scene_diff, "      ");
+                        }
+                    }
+                    Err(error) => {
+                        dirty = true;
+                        println!(
+                            "  unreadable HEAD snapshot for {}: {error:#}",
+                            path.display()
+                        );
+                    }
+                },
+                None => {
+                    dirty = true;
+                    dirty_changes += 1;
+                    println!("  untracked {} ({label})", path.display());
+                }
+            },
+            Err(_) if !repo.root.join(&path).exists() => {
+                dirty = true;
+                println!("  missing   {} ({label})", path.display());
+            }
+            Err(error) => {
+                dirty = true;
+                println!("  unparseable {} ({label}): {error:#}", path.display());
+            }
         }
-    };
-    let head_graph = repo.graph_at_commit(head_commit)?;
-    let scene_diff = diff(&head_graph, &graph);
-    if scene_diff.is_empty() {
-        println!("Working tree clean ({})", format.id());
+    }
+    if dirty {
+        println!("Changes not checkpointed: {dirty_changes}");
     } else {
         println!(
-            "Changes not checkpointed: {} ({})",
-            scene_diff.len(),
-            format.id()
+            "Working tree clean ({} files)",
+            repo.config.tracked_files.len()
         );
-        print_change_lines(&scene_diff, "  ");
     }
     Ok(())
 }
 
 pub(crate) fn merge(target_branch: &str, message: Option<&str>, author: Author) -> Result<u8> {
-    let repo = Repo::open()?;
+    let mut repo = Repo::open()?;
+    let _lock = repo.lock()?;
+    repo.reload_config()?;
     repo.ensure_no_pending_merge()?;
 
     let branch = repo.config.head.clone();
     if branch == target_branch {
         bail!("cannot merge branch '{branch}' into itself");
     }
-    if repo.tracked_path().is_none() {
-        bail!("no tracked file; checkpoint a file before merging");
-    }
-
     let ours_commit = repo.store.branch_commit(&branch)?.ok_or_else(|| {
         anyhow!("current branch '{branch}' has no commits; checkpoint a file first")
     })?;
@@ -227,45 +323,48 @@ pub(crate) fn merge(target_branch: &str, message: Option<&str>, author: Author) 
         .branch_commit(target_branch)?
         .ok_or_else(|| anyhow!("branch '{target_branch}' does not exist or has no commits"))?;
     let base_commit = find_merge_base(&repo.store, ours_commit, theirs_commit)?;
-
-    let base = repo.graph_at_commit(base_commit)?;
-    let ours = repo.graph_at_commit(ours_commit)?;
-    let theirs = repo.graph_at_commit(theirs_commit)?;
-    let result = semantic_merge(&base, &ours, &theirs).context("semantic merge failed")?;
-
-    repo.write_tracked(&result.graph)?;
     let message = message
         .map(str::to_owned)
         .unwrap_or_else(|| format!("Merge branch '{target_branch}' into '{branch}'"));
-
-    if result.conflicts.is_empty() {
-        let commit = repo
-            .store
-            .merge(&branch, target_branch, &result.graph, &message, author)?;
-        println!(
-            "Merged '{target_branch}' into '{branch}' cleanly ({})",
-            short_hash(commit)
-        );
-        return Ok(0);
-    }
-
     let state = MergeState {
         branch: branch.clone(),
         target_branch: target_branch.to_owned(),
         base_commit,
         ours_commit,
         theirs_commit,
-        tracked_file: repo
-            .config
-            .tracked_file
-            .clone()
-            .expect("tracked file checked above"),
-        message,
-        author,
+        tracked_file: None,
+        message: message.clone(),
+        author: author.clone(),
         resolutions: Vec::new(),
     };
-    repo.save_merge_state(&state)?;
+    let result = repo.compute_merge_state(&state)?;
+    repo.write_working_files(&result.files)?;
+    let mut formats = repo.config.tracked_files.clone();
+    ensure_graph_formats(&repo, &result.files, &mut formats);
+    repo.set_tracked_files(formats);
+    repo.save_config()?;
 
+    if result.conflicts.is_empty() {
+        let manifest = repo.manifest_for_graphs(&result.files)?;
+        let commit = repo.store.merge_manifest_at(
+            &branch,
+            target_branch,
+            &manifest,
+            &message,
+            author,
+            now_unix(),
+        )?;
+        println!(
+            "Merged '{target_branch}' into '{branch}' cleanly ({})",
+            short_hash(commit)
+        );
+        for path in result.files.keys() {
+            println!("  {}", path.display());
+        }
+        return Ok(0);
+    }
+
+    repo.save_merge_state(&state)?;
     eprintln!(
         "vgit: {} unresolved semantic conflict{} while merging '{}' into '{}'",
         result.conflicts.len(),
@@ -275,7 +374,7 @@ pub(crate) fn merge(target_branch: &str, message: Option<&str>, author: Author) 
     );
     print_conflict_list(&result.conflicts);
     eprintln!(
-        "The working file contains a valid provisional merge with 'ours' chosen for conflicts."
+        "The working files contain a valid provisional merge with 'ours' chosen for conflicts."
     );
     eprintln!("Resolve with `vgit resolve <index> --ours|--theirs`.");
     Ok(1)
@@ -285,7 +384,30 @@ pub(crate) fn resolve(conflict_index: usize, ours: bool, theirs: bool) -> Result
     if ours == theirs {
         bail!("choose exactly one of --ours or --theirs");
     }
-    let repo = Repo::open()?;
+    if git_state::has_pending()? {
+        let outcome = git_state::resolve(conflict_index, ours)?;
+        println!(
+            "Resolved Git conflict in {} with {}.",
+            outcome.path.display(),
+            if ours { "ours" } else { "theirs" }
+        );
+        if outcome.remaining == 0 {
+            println!("All recorded Git merge conflicts are resolved. Stage the files with Git.");
+            Ok(0)
+        } else {
+            println!("{} conflict(s) remain:", outcome.remaining);
+            git_state::print_pending_conflicts()?;
+            Ok(1)
+        }
+    } else {
+        resolve_vgit(conflict_index, ours)
+    }
+}
+
+fn resolve_vgit(conflict_index: usize, ours: bool) -> Result<u8> {
+    let mut repo = Repo::open()?;
+    let _lock = repo.lock()?;
+    repo.reload_config()?;
     let mut state = repo
         .load_merge_state()?
         .ok_or_else(|| anyhow!("no merge is in progress"))?;
@@ -296,7 +418,7 @@ pub(crate) fn resolve(conflict_index: usize, ours: bool, theirs: bool) -> Result
         bail!("branches moved after the merge started; run `vgit merge` again");
     }
 
-    let result = repo.recompute_merge_state(&state)?;
+    let result = repo.compute_merge_state(&state)?;
     let Some(conflict) = result.conflicts.get(conflict_index).cloned() else {
         bail!(
             "conflict index {conflict_index} is out of range ({} unresolved)",
@@ -309,27 +431,39 @@ pub(crate) fn resolve(conflict_index: usize, ours: bool, theirs: bool) -> Result
         ResolutionChoice::Theirs
     };
     state.resolutions.push(StoredResolution {
+        path: Some(conflict.path.clone()),
         node_id: conflict.node_id.clone(),
         field: conflict.field.clone(),
-        choice: choice.clone(),
+        choice,
     });
 
-    let result = repo.recompute_merge_state(&state)?;
-    repo.write_tracked(&result.graph)?;
+    let result = repo.compute_merge_state(&state)?;
+    repo.write_working_files(&result.files)?;
+    let mut formats = repo.config.tracked_files.clone();
+    ensure_graph_formats(&repo, &result.files, &mut formats);
+    repo.set_tracked_files(formats);
+    repo.save_config()?;
     println!(
-        "Resolved conflict on node '{}' field '{}' with {}.",
-        conflict.node_id,
+        "Resolved conflict in {} on {} field '{}' with {}.",
+        conflict.path.display(),
+        conflict
+            .node_id
+            .as_ref()
+            .map(|id| format!("node '{id}'"))
+            .unwrap_or_else(|| "file".to_owned()),
         conflict.field,
         if ours { "ours" } else { "theirs" }
     );
 
     if result.conflicts.is_empty() {
-        let commit = repo.store.merge(
+        let manifest = repo.manifest_for_graphs(&result.files)?;
+        let commit = repo.store.merge_manifest_at(
             &state.branch,
             &state.target_branch,
-            &result.graph,
+            &manifest,
             &state.message,
             state.author.clone(),
+            now_unix(),
         )?;
         repo.clear_merge_state()?;
         println!(
@@ -348,7 +482,9 @@ pub(crate) fn resolve(conflict_index: usize, ours: bool, theirs: bool) -> Result
 }
 
 pub(crate) fn undo() -> Result<()> {
-    let repo = Repo::open()?;
+    let mut repo = Repo::open()?;
+    let _lock = repo.lock()?;
+    repo.reload_config()?;
     repo.ensure_no_pending_merge()?;
     let Some(entry) = repo.store.undo_last()? else {
         println!("Nothing to undo.");
@@ -362,12 +498,20 @@ pub(crate) fn undo() -> Result<()> {
     );
     if entry.branch == repo.config.head {
         if let Some(commit) = repo.store.branch_commit(&repo.config.head)? {
-            if repo.tracked_path().is_some() {
-                if let Ok(graph) = repo.graph_at_commit(commit) {
-                    if let Err(error) = repo.write_tracked(&graph) {
+            if matches!(
+                entry.operation,
+                OperationKind::Commit | OperationKind::Merge
+            ) {
+                if let Ok(graphs) = repo.graphs_at_commit(commit, None) {
+                    if let Err(error) = repo.write_working_files(&graphs) {
                         eprintln!(
-                            "vgit: branch restored, but working file was not updated: {error:#}"
+                            "vgit: branch restored, but working files were not updated: {error:#}"
                         );
+                    } else {
+                        let mut formats = repo.config.tracked_files.clone();
+                        ensure_graph_formats(&repo, &graphs, &mut formats);
+                        repo.set_tracked_files(formats);
+                        repo.save_config()?;
                     }
                 }
             }
@@ -389,6 +533,13 @@ pub(crate) fn diff_files(
     json_output: bool,
     html_output: Option<&Path>,
 ) -> Result<()> {
+    if file_a.is_dir() || file_b.is_dir() {
+        if !(file_a.is_dir() && file_b.is_dir()) {
+            bail!("both sides must be directories, or both must be files");
+        }
+        return diff_directories(file_a, file_b, json_output, html_output);
+    }
+
     let (format_a, graph_a, bytes_a) = read_document(file_a)?;
     let (format_b, graph_b, bytes_b) = read_document(file_b)?;
     if format_a != format_b {
@@ -411,6 +562,205 @@ pub(crate) fn diff_files(
         html_output,
         &title,
     )
+}
+
+fn diff_directories(
+    dir_a: &Path,
+    dir_b: &Path,
+    json_output: bool,
+    html_output: Option<&Path>,
+) -> Result<()> {
+    let files_a = collect_visual_files(dir_a)?;
+    let files_b = collect_visual_files(dir_b)?;
+    let paths: BTreeSet<PathBuf> = files_a.keys().chain(files_b.keys()).cloned().collect();
+    let mut entries = Vec::new();
+    let mut total = 0usize;
+    let mut renderable = Vec::new();
+
+    for relative in paths {
+        let from_path = files_a.get(&relative);
+        let to_path = files_b.get(&relative);
+        match (from_path, to_path) {
+            (Some(from_path), Some(to_path)) => {
+                let (format_a, from_graph, from_bytes) = read_document(from_path)?;
+                let (format_b, to_graph, to_bytes) = read_document(to_path)?;
+                if format_a != format_b {
+                    bail!(
+                        "{} has different formats between {} and {}",
+                        relative.display(),
+                        dir_a.display(),
+                        dir_b.display()
+                    );
+                }
+                let scene_diff = diff(&from_graph, &to_graph);
+                total += scene_diff.len();
+                let status = if scene_diff.is_empty() {
+                    "unchanged"
+                } else {
+                    "modified"
+                };
+                entries.push(json!({
+                    "path": relative.to_string_lossy().replace('\\', "/"),
+                    "status": status,
+                    "format": format_a.id(),
+                    "change_count": scene_diff.len(),
+                    "diff": serde_json::to_value(&scene_diff)?,
+                }));
+                if !scene_diff.is_empty() {
+                    renderable.push((relative.clone(), format_a, from_bytes, to_bytes, scene_diff));
+                }
+            }
+            (Some(from_path), None) => {
+                let (format, _graph, _bytes) = read_document(from_path)?;
+                entries.push(json!({
+                    "path": relative.to_string_lossy().replace('\\', "/"),
+                    "status": "removed",
+                    "format": format.id(),
+                    "change_count": 0,
+                    "diff": Value::Null,
+                }));
+            }
+            (None, Some(to_path)) => {
+                let (format, _graph, _bytes) = read_document(to_path)?;
+                entries.push(json!({
+                    "path": relative.to_string_lossy().replace('\\', "/"),
+                    "status": "added",
+                    "format": format.id(),
+                    "change_count": 0,
+                    "diff": Value::Null,
+                }));
+            }
+            (None, None) => {}
+        }
+    }
+
+    if let Some(output) = html_output {
+        write_directory_html(output, dir_a, dir_b, &renderable, &entries)?;
+    }
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "mode": "directory",
+                "from": dir_a.display().to_string(),
+                "to": dir_b.display().to_string(),
+                "total_changes": total,
+                "files": entries,
+            }))?
+        );
+    } else if total == 0 && entries.iter().all(|entry| entry["status"] == "unchanged") {
+        println!("No semantic changes.");
+    } else {
+        println!("Directory diff: {} → {}", dir_a.display(), dir_b.display());
+        for entry in &entries {
+            if entry["status"] == "unchanged" {
+                continue;
+            }
+            let count = entry["change_count"].as_u64().unwrap_or(0);
+            println!(
+                "  {:<9} {} ({} change{})",
+                entry["status"].as_str().unwrap_or(""),
+                entry["path"].as_str().unwrap_or(""),
+                count,
+                if count == 1 { "" } else { "s" }
+            );
+        }
+        println!("Total semantic changes: {total}");
+    }
+    Ok(())
+}
+
+type RenderedFile = (PathBuf, Format, Vec<u8>, Vec<u8>, SceneDiff);
+
+fn write_directory_html(
+    output: &Path,
+    dir_a: &Path,
+    dir_b: &Path,
+    renderable: &[RenderedFile],
+    entries: &[Value],
+) -> Result<()> {
+    if output.exists() && !output.is_dir() {
+        bail!("directory diff --html destination must be a directory");
+    }
+    fs::create_dir_all(output).with_context(|| format!("could not create {}", output.display()))?;
+    let mut links = String::new();
+    for (path, format, from_bytes, to_bytes, scene_diff) in renderable {
+        let file_name = format!(
+            "{}.html",
+            path.to_string_lossy()
+                .replace(['/', '\\'], "__")
+                .replace("..", "__")
+        );
+        let target = output.join(&file_name);
+        let from = std::str::from_utf8(from_bytes)
+            .context("base document is not valid UTF-8; cannot render HTML")?;
+        let to = std::str::from_utf8(to_bytes)
+            .context("target document is not valid UTF-8; cannot render HTML")?;
+        let title = format!("Diff: {} · {}", path.display(), format.id());
+        let html = render_with_title(from, to, scene_diff, &[], &title);
+        fs::write(&target, html)
+            .with_context(|| format!("could not write {}", target.display()))?;
+        links.push_str(&format!(
+            "<li><code>{}</code> — {} changes <a href=\"{}\">open report</a></li>",
+            escape_html(&path.to_string_lossy()),
+            scene_diff.len(),
+            escape_html(&file_name)
+        ));
+    }
+    for entry in entries {
+        if entry["status"] == "added" || entry["status"] == "removed" {
+            links.push_str(&format!(
+                "<li><code>{}</code> — {}</li>",
+                escape_html(entry["path"].as_str().unwrap_or("")),
+                escape_html(entry["status"].as_str().unwrap_or(""))
+            ));
+        }
+    }
+    let index = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>vgit directory diff</title><style>body{{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;line-height:1.6}}code{{background:#eef1f7;padding:.1rem .3rem;border-radius:4px}}</style></head><body><h1>vgit directory diff</h1><p>{} → {}</p><ul>{}</ul></body></html>",
+        escape_html(&dir_a.display().to_string()),
+        escape_html(&dir_b.display().to_string()),
+        links
+    );
+    fs::write(output.join("index.html"), index)
+        .with_context(|| format!("could not write {}", output.join("index.html").display()))?;
+    eprintln!("Wrote directory HTML diff to {}", output.display());
+    Ok(())
+}
+
+fn collect_visual_files(directory: &Path) -> Result<BTreeMap<PathBuf, PathBuf>> {
+    let mut output = BTreeMap::new();
+    collect_visual_files_in(directory, directory, &mut output)?;
+    Ok(output)
+}
+
+fn collect_visual_files_in(
+    root: &Path,
+    directory: &Path,
+    output: &mut BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
+    let entries = fs::read_dir(directory)
+        .with_context(|| format!("could not read {}", directory.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            collect_visual_files_in(root, &path, output)?;
+        } else if file_type.is_file() && is_visual_file(&path) {
+            let relative = path
+                .strip_prefix(root)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|_| path.clone());
+            output.insert(relative, path);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn git_diff(
@@ -446,10 +796,19 @@ pub(crate) fn git_merge_driver(base: &Path, ours: &Path, theirs: &Path) -> Resul
         fs::read(theirs).with_context(|| format!("could not read {}", theirs.display()))?;
 
     let format = Format::detect(ours, &ours_bytes)?;
+    let base_text = std::str::from_utf8(&base_bytes)
+        .context("base merge document is not valid UTF-8")?
+        .to_owned();
+    let ours_text = std::str::from_utf8(&ours_bytes)
+        .context("ours merge document is not valid UTF-8")?
+        .to_owned();
+    let theirs_text = std::str::from_utf8(&theirs_bytes)
+        .context("theirs merge document is not valid UTF-8")?
+        .to_owned();
     let base_graph = format.parse(&base_bytes, base)?;
     let ours_graph = format.parse(&ours_bytes, ours)?;
     let theirs_graph = format.parse(&theirs_bytes, theirs)?;
-    let result = semantic_merge(&base_graph, &ours_graph, &theirs_graph)
+    let result = vgit_core::merge(&base_graph, &ours_graph, &theirs_graph)
         .context("semantic merge failed; leaving the working file untouched")?;
 
     let merged = format.serialize(&result.graph)?;
@@ -460,16 +819,26 @@ pub(crate) fn git_merge_driver(base: &Path, ours: &Path, theirs: &Path) -> Resul
     fs::write(ours, merged).with_context(|| format!("could not write {}", ours.display()))?;
 
     if result.conflicts.is_empty() {
+        git_state::clear_conflict(ours)?;
         eprintln!("vgit: semantic merge clean.");
         Ok(0)
     } else {
+        git_state::record_conflict(ours, format, &base_text, &ours_text, &theirs_text)?;
         eprintln!(
             "vgit: {} unresolved semantic conflict{} in {}",
             result.conflicts.len(),
             if result.conflicts.len() == 1 { "" } else { "s" },
             ours.display()
         );
-        print_conflict_list(&result.conflicts);
+        for (index, conflict) in result.conflicts.iter().enumerate() {
+            eprintln!(
+                "  [{index}] node \"{}\" field \"{}\"",
+                conflict.node_id, conflict.field
+            );
+            eprintln!("      base:   {}", prop_text(conflict.base.as_ref()));
+            eprintln!("      ours:   {}", prop_text(conflict.ours.as_ref()));
+            eprintln!("      theirs: {}", prop_text(conflict.theirs.as_ref()));
+        }
         Ok(1)
     }
 }
@@ -637,16 +1006,92 @@ fn compact_value(value: &PropValue) -> String {
     }
 }
 
-fn print_conflict_list(conflicts: &[Conflict]) {
+fn conflict_lines(conflicts: &[FileConflict]) -> Vec<String> {
+    let mut lines = Vec::new();
     for (index, conflict) in conflicts.iter().enumerate() {
-        eprintln!(
-            "  [{index}] node \"{}\" field \"{}\"",
-            conflict.node_id, conflict.field
-        );
-        eprintln!("      base:   {}", prop_text(conflict.base.as_ref()));
-        eprintln!("      ours:   {}", prop_text(conflict.ours.as_ref()));
-        eprintln!("      theirs: {}", prop_text(conflict.theirs.as_ref()));
+        let subject = conflict
+            .node_id
+            .as_ref()
+            .map(|node_id| format!("node \"{node_id}\""))
+            .unwrap_or_else(|| "file".to_owned());
+        lines.push(format!(
+            "  [{index}] {} — {} field \"{}\"",
+            conflict.path.display(),
+            subject,
+            conflict.field
+        ));
+        lines.push(format!(
+            "      base:   {}",
+            prop_text(conflict.base.as_ref())
+        ));
+        lines.push(format!(
+            "      ours:   {}",
+            prop_text(conflict.ours.as_ref())
+        ));
+        lines.push(format!(
+            "      theirs: {}",
+            prop_text(conflict.theirs.as_ref())
+        ));
     }
+    lines
+}
+
+fn print_conflict_list(conflicts: &[FileConflict]) {
+    for line in conflict_lines(conflicts) {
+        eprintln!("{line}");
+    }
+}
+
+fn print_conflict_list_stdout(conflicts: &[FileConflict]) {
+    for line in conflict_lines(conflicts) {
+        println!("{line}");
+    }
+}
+
+fn ensure_manifest_formats(
+    repo: &Repo,
+    manifest: &BTreeMap<PathBuf, vgit_core::SnapshotHash>,
+    formats: &mut BTreeMap<PathBuf, Format>,
+) {
+    for (path, snapshot) in manifest {
+        if formats.contains_key(path) {
+            continue;
+        }
+        if let Some(format) = Format::from_path(path) {
+            formats.insert(path.clone(), format);
+        } else if let Ok(graph) = repo.store.read_snapshot(*snapshot) {
+            formats.insert(path.clone(), Format::for_graph(&graph));
+        }
+    }
+}
+
+fn ensure_graph_formats(
+    repo: &Repo,
+    graphs: &BTreeMap<PathBuf, vgit_core::SceneGraph>,
+    formats: &mut BTreeMap<PathBuf, Format>,
+) {
+    for (path, graph) in graphs {
+        formats.entry(path.clone()).or_insert_with(|| {
+            repo.format_for_path(path)
+                .unwrap_or_else(|| Format::for_graph(graph))
+        });
+    }
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn author_kind_label(kind: AuthorKind) -> &'static str {

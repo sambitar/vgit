@@ -1,10 +1,13 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -12,6 +15,50 @@ use crate::graph::SceneGraph;
 use crate::ids::BlobHash;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static REPOSITORY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+thread_local! {
+    static HELD_REPOSITORY_LOCKS: RefCell<BTreeMap<PathBuf, usize>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Advisory, process-wide and cross-process repository lock guard.
+///
+/// The lock file (`.vgit/lock`) is persistent; the OS advisory lock is held
+/// while this guard is alive. Nested acquisitions by the same thread are
+/// re-entrant so a CLI operation can hold the lock while calling store methods.
+pub struct RepoLock {
+    path: PathBuf,
+    file: Option<File>,
+    guard: Option<MutexGuard<'static, ()>>,
+    nested: bool,
+}
+
+impl Drop for RepoLock {
+    fn drop(&mut self) {
+        if self.nested {
+            HELD_REPOSITORY_LOCKS.with(|locks| {
+                let mut locks = locks.borrow_mut();
+                if let Some(depth) = locks.get_mut(&self.path) {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        locks.remove(&self.path);
+                    }
+                }
+            });
+            return;
+        }
+
+        HELD_REPOSITORY_LOCKS.with(|locks| {
+            locks.borrow_mut().remove(&self.path);
+        });
+        if let Some(file) = &self.file {
+            let _ = FileExt::unlock(file);
+        }
+        self.file = None;
+        self.guard = None;
+    }
+}
 
 /// Whether a commit was authored by a person or an AI agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,10 +103,37 @@ impl Snapshot {
     }
 }
 
+/// Hash of a per-file [`Snapshot`] blob.
+pub type SnapshotHash = BlobHash;
+
+/// The multi-file tree referenced by a commit.
+///
+/// Paths are repository-relative and content hashes point at per-file snapshot
+/// objects. The map ordering is deterministic because it is a `BTreeMap`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub files: BTreeMap<PathBuf, SnapshotHash>,
+}
+
+impl Manifest {
+    pub fn new(files: BTreeMap<PathBuf, SnapshotHash>) -> Self {
+        Self { files }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
 /// An immutable commit object stored in the BLAKE3 object database.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Commit {
+    /// Legacy/primary snapshot hash. Multi-file commits set this to the first
+    /// manifest entry for compatibility with Milestone 3 readers.
     pub snapshot: BlobHash,
+    /// Multi-file manifest tree. `None` denotes a legacy single-file commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<BlobHash>,
     pub parents: Vec<BlobHash>,
     pub author: Author,
     pub timestamp: i64,
@@ -95,6 +169,7 @@ pub struct OplogEntry {
 ///   blobs/<blake3-hex>       raw blobs, snapshots, and commit objects
 ///   refs/heads/<branch>      commit hash for each branch
 ///   oplog.jsonl              reversible branch-ref operations
+///   lock                     advisory repository mutation lock
 /// ```
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -103,6 +178,7 @@ pub struct Store {
     blobs_dir: PathBuf,
     refs_dir: PathBuf,
     oplog_path: PathBuf,
+    lock_path: PathBuf,
 }
 
 impl Store {
@@ -115,6 +191,9 @@ impl Store {
         create_dir(&store.refs_dir)?;
         if !store.oplog_path.exists() {
             write_file(&store.oplog_path, b"")?;
+        }
+        if !store.lock_path.exists() {
+            write_file(&store.lock_path, b"")?;
         }
         Ok(store)
     }
@@ -150,8 +229,54 @@ impl Store {
             blobs_dir: vgit_dir.join("blobs"),
             refs_dir: vgit_dir.join("refs").join("heads"),
             oplog_path: vgit_dir.join("oplog.jsonl"),
+            lock_path: vgit_dir.join("lock"),
             vgit_dir,
         }
+    }
+
+    /// Acquires the advisory repository mutation lock.
+    pub fn lock(&self) -> Result<RepoLock> {
+        let path = self.lock_path.clone();
+        let nested = HELD_REPOSITORY_LOCKS.with(|locks| {
+            let mut locks = locks.borrow_mut();
+            if let Some(depth) = locks.get_mut(&path) {
+                *depth += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if nested {
+            return Ok(RepoLock {
+                path,
+                file: None,
+                guard: None,
+                nested: true,
+            });
+        }
+
+        let guard = REPOSITORY_LOCK.lock().map_err(|_| {
+            Error::InvalidOperation("repository lock was poisoned by another thread".to_owned())
+        })?;
+        create_dir(&self.vgit_dir)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| Error::io(&path, error))?;
+        file.lock_exclusive()
+            .map_err(|error| Error::io(&path, error))?;
+        HELD_REPOSITORY_LOCKS.with(|locks| {
+            locks.borrow_mut().insert(path.clone(), 1);
+        });
+        Ok(RepoLock {
+            path,
+            file: Some(file),
+            guard: Some(guard),
+            nested: false,
+        })
     }
 
     pub fn repo_path(&self) -> &Path {
@@ -227,6 +352,43 @@ impl Store {
         Ok(snapshot.graph)
     }
 
+    /// Writes a deterministic multi-file manifest tree.
+    pub fn write_manifest(&self, manifest: &Manifest) -> Result<BlobHash> {
+        if manifest.files.is_empty() {
+            return Err(Error::InvalidOperation(
+                "a manifest must contain at least one file".to_owned(),
+            ));
+        }
+        for (path, snapshot) in &manifest.files {
+            validate_manifest_path(path)?;
+            if !self.has_blob(*snapshot) {
+                return Err(Error::NotFound(format!(
+                    "manifest entry {} references missing snapshot {snapshot}",
+                    path.display()
+                )));
+            }
+        }
+        let bytes =
+            serde_json::to_vec(manifest).map_err(|error| Error::Serialize(error.to_string()))?;
+        self.put_blob(&bytes)
+    }
+
+    pub fn read_manifest(&self, hash: BlobHash) -> Result<Manifest> {
+        let bytes = self.get_blob(hash)?;
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        for (path, snapshot) in &manifest.files {
+            validate_manifest_path(path)?;
+            if !self.has_blob(*snapshot) {
+                return Err(Error::NotFound(format!(
+                    "manifest {} entry {} references missing snapshot {snapshot}",
+                    hash,
+                    path.display()
+                )));
+            }
+        }
+        Ok(manifest)
+    }
+
     /// Writes a commit object without moving a branch or touching the oplog.
     pub fn write_commit(&self, commit: &Commit) -> Result<BlobHash> {
         if !self.has_blob(commit.snapshot) {
@@ -234,6 +396,9 @@ impl Store {
                 "commit references missing snapshot {}",
                 commit.snapshot
             )));
+        }
+        if let Some(tree) = commit.tree {
+            self.read_manifest(tree)?;
         }
         for parent in &commit.parents {
             if !self.has_blob(*parent) {
@@ -258,6 +423,7 @@ impl Store {
 
     /// Creates a branch pointing at an existing commit.
     pub fn create_branch(&self, name: &str, at: BlobHash) -> Result<()> {
+        let _lock = self.lock()?;
         let name = validate_branch_name(name)?;
         if self.branch_commit(&name)?.is_some() {
             return Err(Error::InvalidOperation(format!(
@@ -265,8 +431,7 @@ impl Store {
             )));
         }
         self.read_commit(at)?;
-        let path = self.ref_path(&name)?;
-        write_atomic(&path, format!("{at}\n").as_bytes())?;
+        self.set_branch_ref_checked(&name, None, Some(at))?;
         self.append_op(OplogEntry {
             operation: OperationKind::BranchCreate,
             branch: name,
@@ -277,12 +442,12 @@ impl Store {
     }
 
     pub fn delete_branch(&self, name: &str) -> Result<BlobHash> {
+        let _lock = self.lock()?;
         let name = validate_branch_name(name)?;
         let current = self
             .branch_commit(&name)?
             .ok_or_else(|| Error::InvalidOperation(format!("branch {name:?} does not exist")))?;
-        let path = self.ref_path(&name)?;
-        fs::remove_file(&path).map_err(|error| Error::io(&path, error))?;
+        self.set_branch_ref_checked(&name, Some(current), None)?;
         self.append_op(OplogEntry {
             operation: OperationKind::BranchDelete,
             branch: name,
@@ -347,19 +512,70 @@ impl Store {
         author: Author,
         timestamp: i64,
     ) -> Result<BlobHash> {
+        let _lock = self.lock()?;
         let branch = validate_branch_name(branch)?;
         let before = self.branch_commit(&branch)?;
         let snapshot = self.write_snapshot(graph)?;
         let parents = before.into_iter().collect();
         let commit = Commit {
             snapshot,
+            tree: None,
             parents,
             author,
             timestamp,
             message: message.into(),
         };
         let hash = self.write_commit(&commit)?;
-        self.set_branch_ref(&branch, hash)?;
+        self.set_branch_ref_checked(&branch, before, Some(hash))?;
+        self.append_op(OplogEntry {
+            operation: OperationKind::Commit,
+            branch,
+            before,
+            after: Some(hash),
+            timestamp,
+        })?;
+        Ok(hash)
+    }
+
+    /// Commits a multi-file manifest to a branch, creating it if needed.
+    pub fn commit_manifest(
+        &self,
+        branch: &str,
+        manifest: &Manifest,
+        message: impl Into<String>,
+        author: Author,
+    ) -> Result<BlobHash> {
+        self.commit_manifest_at(branch, manifest, message, author, now_unix())
+    }
+
+    pub fn commit_manifest_at(
+        &self,
+        branch: &str,
+        manifest: &Manifest,
+        message: impl Into<String>,
+        author: Author,
+        timestamp: i64,
+    ) -> Result<BlobHash> {
+        let _lock = self.lock()?;
+        let branch = validate_branch_name(branch)?;
+        let before = self.branch_commit(&branch)?;
+        let tree = self.write_manifest(manifest)?;
+        let primary = *manifest
+            .files
+            .values()
+            .next()
+            .ok_or_else(|| Error::InvalidOperation("empty manifest".to_owned()))?;
+        let parents = before.into_iter().collect();
+        let commit = Commit {
+            snapshot: primary,
+            tree: Some(tree),
+            parents,
+            author,
+            timestamp,
+            message: message.into(),
+        };
+        let hash = self.write_commit(&commit)?;
+        self.set_branch_ref_checked(&branch, before, Some(hash))?;
         self.append_op(OplogEntry {
             operation: OperationKind::Commit,
             branch,
@@ -392,6 +608,7 @@ impl Store {
         author: Author,
         timestamp: i64,
     ) -> Result<BlobHash> {
+        let _lock = self.lock()?;
         let branch = validate_branch_name(branch)?;
         let other = validate_branch_name(other)?;
         let before = self.branch_commit(&branch)?.ok_or_else(|| {
@@ -406,13 +623,73 @@ impl Store {
         let snapshot = self.write_snapshot(graph)?;
         let commit = Commit {
             snapshot,
+            tree: None,
             parents,
             author,
             timestamp,
             message: message.into(),
         };
         let hash = self.write_commit(&commit)?;
-        self.set_branch_ref(&branch, hash)?;
+        self.set_branch_ref_checked(&branch, Some(before), Some(hash))?;
+        self.append_op(OplogEntry {
+            operation: OperationKind::Merge,
+            branch,
+            before: Some(before),
+            after: Some(hash),
+            timestamp,
+        })?;
+        Ok(hash)
+    }
+
+    pub fn merge_manifest(
+        &self,
+        branch: &str,
+        other: &str,
+        manifest: &Manifest,
+        message: impl Into<String>,
+        author: Author,
+    ) -> Result<BlobHash> {
+        self.merge_manifest_at(branch, other, manifest, message, author, now_unix())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_manifest_at(
+        &self,
+        branch: &str,
+        other: &str,
+        manifest: &Manifest,
+        message: impl Into<String>,
+        author: Author,
+        timestamp: i64,
+    ) -> Result<BlobHash> {
+        let _lock = self.lock()?;
+        let branch = validate_branch_name(branch)?;
+        let other = validate_branch_name(other)?;
+        let before = self.branch_commit(&branch)?.ok_or_else(|| {
+            Error::InvalidOperation(format!("target branch {branch:?} has no commits"))
+        })?;
+        let other_tip = self.branch_commit(&other)?.ok_or_else(|| {
+            Error::InvalidOperation(format!("merge branch {other:?} has no commits"))
+        })?;
+        let mut parents = vec![before, other_tip];
+        parents.dedup();
+
+        let tree = self.write_manifest(manifest)?;
+        let primary = *manifest
+            .files
+            .values()
+            .next()
+            .ok_or_else(|| Error::InvalidOperation("empty manifest".to_owned()))?;
+        let commit = Commit {
+            snapshot: primary,
+            tree: Some(tree),
+            parents,
+            author,
+            timestamp,
+            message: message.into(),
+        };
+        let hash = self.write_commit(&commit)?;
+        self.set_branch_ref_checked(&branch, Some(before), Some(hash))?;
         self.append_op(OplogEntry {
             operation: OperationKind::Merge,
             branch,
@@ -448,25 +725,16 @@ impl Store {
     /// A second call undoes the preceding operation, so this is a true one-step
     /// undo that can be applied repeatedly. Immutable objects are retained.
     pub fn undo_last(&self) -> Result<Option<OplogEntry>> {
+        let _lock = self.lock()?;
         let mut entries = self.oplog()?;
         let Some(entry) = entries.pop() else {
             return Ok(None);
         };
 
-        match entry.before {
-            Some(hash) => {
-                self.read_commit(hash)?;
-                self.set_branch_ref(&entry.branch, hash)?;
-            }
-            None => {
-                let path = self.ref_path(&entry.branch)?;
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(Error::io(&path, error)),
-                }
-            }
+        if let Some(hash) = entry.before {
+            self.read_commit(hash)?;
         }
+        self.set_branch_ref_checked(&entry.branch, entry.after, entry.before)?;
 
         let mut contents = Vec::new();
         for entry in &entries {
@@ -486,12 +754,34 @@ impl Store {
             .open(&self.oplog_path)
             .map_err(|error| Error::io(&self.oplog_path, error))?;
         file.write_all(&line)
+            .map_err(|error| Error::io(&self.oplog_path, error))?;
+        file.sync_data()
             .map_err(|error| Error::io(&self.oplog_path, error))
     }
 
-    fn set_branch_ref(&self, branch: &str, hash: BlobHash) -> Result<()> {
+    fn set_branch_ref_checked(
+        &self,
+        branch: &str,
+        expected: Option<BlobHash>,
+        new: Option<BlobHash>,
+    ) -> Result<()> {
         let path = self.ref_path(branch)?;
-        write_atomic(&path, format!("{hash}\n").as_bytes())
+        let actual = self.branch_commit(branch)?;
+        if actual != expected {
+            return Err(Error::ConcurrentModification(format!(
+                "branch {branch:?} moved unexpectedly (expected {}, found {})",
+                display_head(expected),
+                display_head(actual)
+            )));
+        }
+        match new {
+            Some(hash) => write_atomic(&path, format!("{hash}\n").as_bytes()),
+            None => match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(Error::io(&path, error)),
+            },
+        }
     }
 
     fn ref_path(&self, branch: &str) -> Result<PathBuf> {
@@ -502,6 +792,32 @@ impl Store {
     fn blob_path(&self, hash: BlobHash) -> PathBuf {
         self.blobs_dir.join(hash.to_hex())
     }
+}
+
+fn validate_manifest_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::InvalidOperation(
+            "manifest paths must not be empty".to_owned(),
+        ));
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            _ => {
+                return Err(Error::InvalidOperation(format!(
+                    "manifest path {} must be repository-relative without traversal",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn display_head(head: Option<BlobHash>) -> String {
+    head.map(|hash| hash.to_hex())
+        .unwrap_or_else(|| "no commit".to_owned())
 }
 
 fn collect_refs(root: &Path, dir: &Path, branches: &mut BTreeMap<String, BlobHash>) -> Result<()> {
@@ -605,4 +921,33 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{SceneGraph, SceneNode};
+    use crate::ids::NodeId;
+
+    fn graph() -> SceneGraph {
+        let mut graph = SceneGraph::new("root", "group");
+        graph
+            .add_child(&NodeId::from("root"), SceneNode::new("shape", "rect"))
+            .unwrap();
+        graph
+    }
+
+    #[test]
+    fn branch_ref_compare_and_swap_rejects_unexpected_head() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::init(directory.path()).unwrap();
+        let first = store
+            .commit_at("main", &graph(), "first", Author::human("test"), 1)
+            .unwrap();
+        let error = store
+            .set_branch_ref_checked("main", None, Some(first))
+            .unwrap_err();
+        assert!(matches!(error, Error::ConcurrentModification(_)));
+        assert!(error.to_string().contains("moved unexpectedly"));
+    }
 }

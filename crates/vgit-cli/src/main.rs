@@ -2,6 +2,7 @@
 
 mod commands;
 mod git;
+mod git_state;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -27,10 +28,13 @@ enum Command {
     /// Initialize a vgit repository in the current directory.
     Init,
 
-    /// Commit the semantic snapshot of a file to the current branch.
+    /// Commit semantic snapshots of visual files to the current branch.
     Checkpoint {
-        /// File to checkpoint (.svg, .json, or .tokens).
-        file: PathBuf,
+        /// Files to checkpoint (.svg, .json, or .tokens).
+        files: Vec<PathBuf>,
+        /// Checkpoint every supported visual file in the repository.
+        #[arg(long)]
+        all: bool,
         /// Commit message.
         #[arg(short, long)]
         message: String,
@@ -163,11 +167,12 @@ fn run(cli: Cli) -> Result<u8> {
             Ok(0)
         }
         Command::Checkpoint {
-            file,
+            files,
+            all,
             message,
             author,
         } => {
-            commands::checkpoint(&file, &message, author.into_author())?;
+            commands::checkpoint(&files, all, &message, author.into_author())?;
             Ok(0)
         }
         Command::Branch { name } => {

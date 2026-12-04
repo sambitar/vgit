@@ -29,6 +29,14 @@ fn success(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+fn write_token(path: &Path, value: &str) {
+    fs::write(
+        path,
+        format!(r##"{{"color":{{"brand":{{"$value":"{value}"}}}}}}"##),
+    )
+    .unwrap();
+}
+
 fn write_scene(path: &Path, header: &str, footer: &str, content: &str) {
     fs::write(
         path,
@@ -189,6 +197,20 @@ fn initialize_tools_list_and_schemas() {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert!(!tool["description"].as_str().unwrap().is_empty());
     }
+    assert!(
+        tools
+            .iter()
+            .find(|tool| tool["name"] == "vgit_diff")
+            .unwrap()["inputSchema"]["properties"]["path"]
+            .is_object()
+    );
+    assert!(
+        tools
+            .iter()
+            .find(|tool| tool["name"] == "vgit_cherry_pick_node")
+            .unwrap()["inputSchema"]["properties"]["path"]
+            .is_object()
+    );
 
     let status = client.tool("vgit_status", json!({}));
     assert_eq!(status["branch"], "main");
@@ -398,4 +420,91 @@ fn missing_repository_fails_to_start() {
     );
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("not an initialized vgit repository"));
+}
+
+#[test]
+fn multi_file_mcp_checkpoint_diff_merge_and_resolution() {
+    let (directory, scene) = initialized_repo();
+    let root = directory.path();
+    let tokens = root.join("tokens.tokens.json");
+    write_token(&tokens, "#000000");
+    let mut client = McpClient::start(root);
+
+    client.tool(
+        "vgit_checkpoint",
+        json!({"message": "scene base", "file": "scene.svg"}),
+    );
+    client.tool(
+        "vgit_checkpoint",
+        json!({"message": "token base", "file": "tokens.tokens.json"}),
+    );
+    let status = client.tool("vgit_status", json!({}));
+    assert_eq!(status["tracked_files"].as_array().unwrap().len(), 2);
+
+    client.tool("vgit_branch", json!({"name": "ai/multi"}));
+    client.tool("vgit_switch", json!({"branch": "ai/multi"}));
+    write_scene(&scene, "#111111", "#ffffff", "#888888");
+    write_token(&tokens, "#111111");
+    client.tool("vgit_checkpoint", json!({"message": "feature files"}));
+
+    client.tool("vgit_switch", json!({"branch": "main"}));
+    write_scene(&scene, "#222222", "#ffffff", "#888888");
+    write_token(&tokens, "#222222");
+    client.tool("vgit_checkpoint", json!({"message": "main files"}));
+
+    let diff = client.tool(
+        "vgit_diff",
+        json!({
+            "from": "main",
+            "to": "ai/multi",
+            "html_out": "reports/multi"
+        }),
+    );
+    assert_eq!(diff["files"].as_array().unwrap().len(), 2);
+    assert_eq!(diff["change_count"], 2);
+    assert_eq!(diff["html_out"], "reports/multi");
+    assert!(root.join("reports/multi/index.html").is_file());
+
+    let cherry_error = client.tool_error(
+        "vgit_cherry_pick_node",
+        json!({"branch": "ai/multi", "node_id": "header"}),
+    );
+    assert!(cherry_error.contains("multiple files"));
+    let cherry = client.tool(
+        "vgit_cherry_pick_node",
+        json!({
+            "branch": "ai/multi",
+            "path": "scene.svg",
+            "node_id": "footer",
+            "include_subtree": true
+        }),
+    );
+    assert_eq!(cherry["status"], "unchanged");
+    assert_eq!(cherry["path"], "scene.svg");
+
+    let merge = client.tool("vgit_merge", json!({"branch": "ai/multi"}));
+    assert_eq!(merge["status"], "conflict");
+    assert_eq!(merge["conflict_count"], 2);
+    let paths: Vec<&str> = merge["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|conflict| conflict["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["scene.svg", "tokens.tokens.json"]);
+
+    let first = client.tool(
+        "vgit_resolve_conflict",
+        json!({"index": 0, "resolution": "theirs"}),
+    );
+    assert_eq!(first["status"], "conflicts_remain");
+    assert_eq!(first["conflict_count"], 1);
+    let second = client.tool(
+        "vgit_resolve_conflict",
+        json!({"index": 0, "resolution": "theirs"}),
+    );
+    assert_eq!(second["status"], "merged");
+    assert!(fs::read_to_string(&scene).unwrap().contains("#111111"));
+    assert!(fs::read_to_string(&tokens).unwrap().contains("#111111"));
+    assert_eq!(client.tool("vgit_status", json!({}))["conflict_count"], 0);
 }

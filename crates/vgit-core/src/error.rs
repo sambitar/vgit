@@ -21,6 +21,9 @@ pub enum Error {
     #[error("invalid repository operation: {0}")]
     InvalidOperation(String),
 
+    #[error("concurrent modification: {0}")]
+    ConcurrentModification(String),
+
     #[error("invalid hash: {0}")]
     InvalidHash(String),
 

@@ -179,7 +179,7 @@ fn tools_list() -> Value {
         "tools": [
             {
                 "name": "vgit_status",
-                "description": "Show the active branch, HEAD commit, tracked file, and any unresolved merge conflicts.",
+                "description": "Show the active branch, HEAD commit, tracked files, and any unresolved per-file merge conflicts.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -226,7 +226,7 @@ fn tools_list() -> Value {
             },
             {
                 "name": "vgit_checkpoint",
-                "description": "Commit a semantic snapshot of an SVG or JSON token file, automatically tagged as an Agent author.",
+                "description": "Commit semantic snapshots for a tracked multi-file manifest. With file, updates that file; without file, checkpoints all currently tracked files. Automatically tagged as an Agent author.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -239,13 +239,14 @@ fn tools_list() -> Value {
             },
             {
                 "name": "vgit_diff",
-                "description": "Return a structured semantic SceneDiff between two branches or commits. Optionally write a self-contained vgit-html visual report inside the repository.",
+                "description": "Return structured semantic SceneDiff data between two branches or commits, optionally restricted to one tracked file. Optionally write a self-contained vgit-html report (or a report directory for multi-file diffs).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "from": {"type": "string", "description": "Base branch, commit hash, short hash, or HEAD."},
                         "to": {"type": "string", "description": "Target branch, commit hash, short hash, or HEAD."},
-                        "html_out": {"type": "string", "description": "Optional repository-contained HTML report path."}
+                        "path": {"type": "string", "description": "Optional tracked file path. Omit to diff every manifest file."},
+                        "html_out": {"type": "string", "description": "Optional report path for one file, or output directory for a multi-file diff."}
                     },
                     "required": ["from", "to"],
                     "additionalProperties": false
@@ -253,7 +254,7 @@ fn tools_list() -> Value {
             },
             {
                 "name": "vgit_merge",
-                "description": "Three-way semantic merge a branch into the active branch. Returns either a clean merge commit or a structured list of non-blocking conflicts.",
+                "description": "Three-way semantic merge of all files in a branch manifest into the active branch. Returns either a clean merge commit or path-keyed non-blocking conflicts.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -266,11 +267,12 @@ fn tools_list() -> Value {
             },
             {
                 "name": "vgit_cherry_pick_node",
-                "description": "Copy one NodeId, and optionally its subtree, from another branch onto the active branch and commit it. Useful for accepting just one redesigned section such as a Header.",
+                "description": "Copy one NodeId, and optionally its subtree, from a file in another branch onto the active branch and commit it. Useful for accepting just one redesigned section such as a Header.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "branch": {"type": "string", "description": "Source branch."},
+                        "path": {"type": "string", "description": "Optional tracked file path; required when multiple files are tracked."},
                         "node_id": {"type": "string", "description": "Stable NodeId to copy."},
                         "include_subtree": {"type": "boolean", "default": true, "description": "Copy descendants as well as the node itself."},
                         "message": {"type": "string", "description": "Optional checkpoint message."}
@@ -281,7 +283,7 @@ fn tools_list() -> Value {
             },
             {
                 "name": "vgit_resolve_conflict",
-                "description": "Resolve the active merge conflict at an index using ours, theirs, or a custom JSON property value.",
+                "description": "Resolve the active path-keyed merge conflict at an index using ours, theirs, or a custom JSON property value.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
