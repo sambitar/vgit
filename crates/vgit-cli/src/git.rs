@@ -128,14 +128,38 @@ pub(crate) fn read_blob(rev: &str, path: &Path) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+fn canonicalize_or_lexical(path: &Path) -> PathBuf {
+    let normalized = lexical_normalize(path);
+    if let Ok(canonical) = fs::canonicalize(&normalized) {
+        return canonical;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized.as_path();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return normalized;
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return normalized;
+        };
+        cursor = parent;
+    }
+    let mut resolved = fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in missing.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
 pub(crate) fn repo_relative_path(root: &Path, path: &Path) -> Result<String> {
     let cwd = std::env::current_dir().context("could not read current directory")?;
     let absolute = if path.is_absolute() {
-        lexical_normalize(path)
+        canonicalize_or_lexical(path)
     } else {
-        lexical_normalize(&cwd.join(path))
+        canonicalize_or_lexical(&cwd.join(path))
     };
-    let root = lexical_normalize(root);
+    let root = canonicalize_or_lexical(root);
     let relative = absolute.strip_prefix(&root).map_err(|_| {
         anyhow!(
             "{} is outside the Git repository {}",
