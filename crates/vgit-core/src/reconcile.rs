@@ -126,24 +126,37 @@ pub fn reconcile_ids(base: &SceneGraph, target: &mut SceneGraph) -> Result<()> {
             continue;
         }
 
+        // A differing cardinality means an identical-looking sibling was
+        // inserted or deleted. Context alone cannot prove which positional node
+        // is which, so keep these nodes unmatched and let them surface as
+        // additions/removals instead of silently swapping identity.
+        if targets.len() != base_ids.len() {
+            continue;
+        }
+
         for target_id in targets {
             if base_ids.is_empty() {
                 break;
             }
             let target_neighbours = neighbour_context(target, &target_id);
-            let (best_index, _) = base_ids
+            let scores: Vec<usize> = base_ids
                 .iter()
-                .enumerate()
-                .map(|(index, base_id)| {
-                    let score = neighbour_score(&target_id, &target_neighbours, base, base_id);
-                    (index, score)
-                })
-                .max_by(|(left_index, left_score), (right_index, right_score)| {
-                    left_score
-                        .cmp(right_score)
-                        .then_with(|| base_ids[*right_index].cmp(&base_ids[*left_index]))
-                })
-                .expect("non-empty base candidates");
+                .map(|base_id| neighbour_score(&target_neighbours, base, base_id))
+                .collect();
+            let best_score = *scores.iter().max().unwrap_or(&0);
+            if best_score == 0 {
+                // No distinguishing neighbour context: ambiguous.
+                continue;
+            }
+            let best_count = scores.iter().filter(|score| **score == best_score).count();
+            if best_count != 1 {
+                // Ambiguous tie: require unique context.
+                continue;
+            }
+            let best_index = scores
+                .iter()
+                .position(|score| *score == best_score)
+                .expect("best score exists");
             let base_id = base_ids.remove(best_index);
             matches.insert(target_id, base_id);
         }
@@ -319,16 +332,12 @@ fn neighbour_signature(node: &SceneNode) -> String {
 }
 
 fn neighbour_score(
-    target_id: &NodeId,
     target_neighbours: &(Option<String>, Option<String>),
     base_graph: &SceneGraph,
     base_id: &NodeId,
 ) -> usize {
     let base_neighbours = neighbour_context(base_graph, base_id);
     let mut score = 0;
-    if target_id == base_id {
-        score += 8;
-    }
     if target_neighbours.0.is_some() && target_neighbours.0 == base_neighbours.0 {
         score += 4;
     }

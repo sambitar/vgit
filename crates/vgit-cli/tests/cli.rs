@@ -132,6 +132,40 @@ fn full_cli_lifecycle_init_checkpoint_branch_merge_undo() {
 }
 
 #[test]
+fn undo_and_redo_survive_separate_cli_processes() {
+    let directory = tempfile::tempdir().unwrap();
+    let scene = directory.path().join("scene.svg");
+    write_svg(&scene, "#000000", "#ffffff");
+
+    success(&run(directory.path(), &["init"]));
+    success(&run(
+        directory.path(),
+        &["checkpoint", "scene.svg", "-m", "first"],
+    ));
+    replace(&scene, "#000000", "#ff0000");
+    success(&run(
+        directory.path(),
+        &["checkpoint", "scene.svg", "-m", "second"],
+    ));
+    let second = success(&run(directory.path(), &["log"]))
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(second.contains("commit"));
+
+    success(&run(directory.path(), &["undo"]));
+    assert!(fs::read_to_string(&scene).unwrap().contains("#000000"));
+    success(&run(directory.path(), &["redo"]));
+    assert!(fs::read_to_string(&scene).unwrap().contains("#ff0000"));
+    assert!(success(&run(directory.path(), &["status"])).contains("Working tree clean"));
+
+    success(&run(directory.path(), &["undo"]));
+    success(&run(directory.path(), &["redo"]));
+    assert!(fs::read_to_string(&scene).unwrap().contains("#ff0000"));
+}
+
+#[test]
 fn merge_conflict_reports_index_and_resolves_with_theirs() {
     let directory = tempfile::tempdir().unwrap();
     let scene = directory.path().join("scene.svg");

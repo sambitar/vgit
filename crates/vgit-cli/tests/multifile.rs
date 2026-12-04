@@ -39,6 +39,22 @@ fn success(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+fn working_files(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+        })
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
 fn write_svg(path: &Path, fill: &str) {
     fs::write(
         path,
@@ -477,4 +493,130 @@ fn simultaneous_cli_checkpoints_do_not_lose_history_or_tracked_files() {
     let tracked = config["tracked_files"].as_object().unwrap();
     assert!(tracked.contains_key("a.svg"));
     assert!(tracked.contains_key("b.tokens.json"));
+}
+
+#[test]
+fn file_lifecycle_rm_mv_untrack_and_switch_match_exact_file_sets() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for name in ["a.svg", "b.svg", "c.svg"] {
+        write_svg(&root.join(name), "#000000");
+    }
+    success(&run(root, &["init"]));
+    success(&run(
+        root,
+        &["checkpoint", "a.svg", "b.svg", "c.svg", "-m", "base"],
+    ));
+    success(&run(root, &["branch", "feature"]));
+
+    success(&run(root, &["rm", "b.svg", "-m", "delete b"]));
+    assert!(!root.join("b.svg").exists());
+    success(&run(
+        root,
+        &["mv", "c.svg", "c-renamed.svg", "-m", "rename c"],
+    ));
+    assert!(!root.join("c.svg").exists());
+    assert!(root.join("c-renamed.svg").is_file());
+    success(&run(root, &["untrack", "a.svg", "-m", "untrack a"]));
+    assert!(
+        root.join("a.svg").is_file(),
+        "untrack must leave the file on disk"
+    );
+    assert_eq!(working_files(root), vec!["a.svg", "c-renamed.svg"]);
+    let status = success(&run(root, &["status"]));
+    assert!(status.contains("c-renamed.svg"));
+    assert!(!status.contains("clean     a.svg"));
+    assert!(!status.contains("clean     b.svg"));
+    assert!(!status.contains("clean     c.svg"));
+
+    success(&run(root, &["switch", "feature"]));
+    assert_eq!(working_files(root), vec!["a.svg", "b.svg", "c.svg"]);
+    assert!(success(&run(root, &["status"])).contains("Working tree clean (3 files)"));
+
+    success(&run(root, &["switch", "main"]));
+    assert_eq!(working_files(root), vec!["c-renamed.svg"]);
+    assert!(success(&run(root, &["status"])).contains("Working tree clean (1 file)"));
+
+    success(&run(root, &["switch", "feature"]));
+    assert_eq!(working_files(root), vec!["a.svg", "b.svg", "c.svg"]);
+
+    let store = Store::open(root).unwrap();
+    let main = store.branch_commit("main").unwrap().unwrap();
+    let main_manifest = store
+        .read_manifest(store.read_commit(main).unwrap().tree.unwrap())
+        .unwrap();
+    assert_eq!(
+        main_manifest.files.keys().cloned().collect::<Vec<_>>(),
+        vec![PathBuf::from("c-renamed.svg")]
+    );
+    let feature = store.branch_commit("feature").unwrap().unwrap();
+    let feature_manifest = store
+        .read_manifest(store.read_commit(feature).unwrap().tree.unwrap())
+        .unwrap();
+    assert_eq!(
+        feature_manifest.files.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            PathBuf::from("a.svg"),
+            PathBuf::from("b.svg"),
+            PathBuf::from("c.svg")
+        ]
+    );
+}
+
+#[test]
+fn switch_guards_unsaved_changes_and_rm_guards_modified_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_svg(&root.join("a.svg"), "#000000");
+    write_svg(&root.join("b.svg"), "#000000");
+    success(&run(root, &["init"]));
+    success(&run(root, &["checkpoint", "a.svg", "b.svg", "-m", "base"]));
+    success(&run(root, &["branch", "feature"]));
+
+    replace(&root.join("a.svg"), "#000000", "#ff0000");
+    let switch = run(root, &["switch", "feature"]);
+    assert_eq!(switch.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&switch.stderr).contains("unsaved working changes"));
+    assert!(
+        fs::read_to_string(root.join("a.svg"))
+            .unwrap()
+            .contains("#ff0000")
+    );
+
+    let rm = run(root, &["rm", "a.svg"]);
+    assert_eq!(rm.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rm.stderr).contains("uncheckpointed changes"));
+    assert!(root.join("a.svg").exists());
+
+    success(&run(root, &["switch", "feature", "--force"]));
+    assert!(
+        fs::read_to_string(root.join("a.svg"))
+            .unwrap()
+            .contains("#000000")
+    );
+    assert!(success(&run(root, &["status"])).contains("clean"));
+}
+
+#[test]
+fn rm_all_and_untrack_all_can_commit_empty_manifests() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_svg(&root.join("a.svg"), "#000000");
+    write_svg(&root.join("b.svg"), "#000000");
+    success(&run(root, &["init"]));
+    success(&run(root, &["checkpoint", "a.svg", "b.svg", "-m", "base"]));
+
+    success(&run(root, &["untrack", "a.svg", "-m", "untrack a"]));
+    assert!(root.join("a.svg").exists());
+    success(&run(root, &["rm", "b.svg", "-m", "remove b"]));
+    assert!(!root.join("b.svg").exists());
+    let status = success(&run(root, &["status"]));
+    assert!(status.contains("No tracked files"));
+
+    let store = Store::open(root).unwrap();
+    let head = store.branch_commit("main").unwrap().unwrap();
+    let manifest = store
+        .read_manifest(store.read_commit(head).unwrap().tree.unwrap())
+        .unwrap();
+    assert!(manifest.files.is_empty());
 }

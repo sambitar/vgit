@@ -67,14 +67,12 @@ pub(crate) fn checkpoint(
         unique.into_iter().collect()
     };
 
-    let mut formats = repo.config.tracked_files.clone();
     for path in &target_paths {
-        let (format, graph) = repo.read_working_graph(path)?;
+        let (_, graph) = repo.read_working_graph(path)?;
         manifest_files.insert(path.clone(), repo.store.write_snapshot(&graph)?);
-        formats.insert(path.clone(), format);
     }
-    ensure_manifest_formats(&repo, &manifest_files, &mut formats);
     let manifest = Manifest::new(manifest_files);
+    let formats = repo.formats_for_manifest(&manifest)?;
     let commit = repo
         .store
         .commit_manifest_at(&branch, &manifest, message, author, now_unix())?;
@@ -126,26 +124,212 @@ pub(crate) fn branch(name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn switch(branch: &str) -> Result<()> {
+pub(crate) fn switch(branch: &str, force: bool) -> Result<()> {
+    let mut repo = Repo::open()?;
+    let outcome = repo.switch_branch(branch, force)?;
+    println!(
+        "Switched to branch '{branch}' ({})",
+        short_hash(outcome.commit)
+    );
+    for path in &outcome.restored {
+        println!("  restored {}", path.display());
+    }
+    for path in &outcome.removed {
+        println!("  removed  {}", path.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn rm(
+    files: &[PathBuf],
+    message: Option<&str>,
+    author: Author,
+    force: bool,
+) -> Result<()> {
+    if files.is_empty() {
+        bail!("provide at least one tracked file to remove");
+    }
     let mut repo = Repo::open()?;
     let _lock = repo.lock()?;
     repo.reload_config()?;
     repo.ensure_no_pending_merge()?;
+    let branch = repo.config.head.clone();
+    let head = repo
+        .store
+        .branch_commit(&branch)?
+        .ok_or_else(|| anyhow!("current branch '{branch}' has no commits"))?;
+    let manifest = repo.manifest_at_commit(head, None)?;
+    let paths = normalize_lifecycle_paths(&repo, files)?;
+    for path in &paths {
+        if !manifest.files.contains_key(path) {
+            bail!("{} is not tracked on branch '{branch}'", path.display());
+        }
+    }
+    let dirty = dirty_working_files_for(&repo, &manifest.files, &paths, false)?;
+    if !force && !dirty.is_empty() {
+        bail!(
+            "refusing to remove files with uncheckpointed changes: {}\ncheckpoint first or use --force",
+            dirty
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    let mut new_manifest = manifest.files.clone();
+    for path in &paths {
+        new_manifest.remove(path);
+    }
+    let message = message
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Remove {}", display_paths(&paths)));
+    let manifest = Manifest::new(new_manifest);
+    let formats = repo.formats_for_manifest(&manifest)?;
+    let commit =
+        repo.store
+            .commit_manifest_at(&branch, &manifest, &message, author.clone(), now_unix())?;
+    repo.set_tracked_files(formats);
+    repo.save_config()?;
+    for path in &paths {
+        remove_working_file(&repo, path)?;
+    }
+    println!(
+        "[{} {}] {}\n  removed {}",
+        branch,
+        short_hash(commit),
+        message,
+        display_paths(&paths)
+    );
+    Ok(())
+}
+
+pub(crate) fn untrack(files: &[PathBuf], message: Option<&str>, author: Author) -> Result<()> {
+    if files.is_empty() {
+        bail!("provide at least one tracked file to untrack");
+    }
+    let mut repo = Repo::open()?;
+    let _lock = repo.lock()?;
+    repo.reload_config()?;
+    repo.ensure_no_pending_merge()?;
+    let branch = repo.config.head.clone();
+    let head = repo
+        .store
+        .branch_commit(&branch)?
+        .ok_or_else(|| anyhow!("current branch '{branch}' has no commits"))?;
+    let manifest = repo.manifest_at_commit(head, None)?;
+    let paths = normalize_lifecycle_paths(&repo, files)?;
+    for path in &paths {
+        if !manifest.files.contains_key(path) {
+            bail!("{} is not tracked on branch '{branch}'", path.display());
+        }
+    }
+
+    let mut new_manifest = manifest.files.clone();
+    for path in &paths {
+        new_manifest.remove(path);
+    }
+    let message = message
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Untrack {}", display_paths(&paths)));
+    let manifest = Manifest::new(new_manifest);
+    let formats = repo.formats_for_manifest(&manifest)?;
     let commit = repo
         .store
-        .branch_commit(branch)?
-        .ok_or_else(|| anyhow!("branch '{branch}' does not exist or has no commits"))?;
-    let graphs = repo.graphs_at_commit(commit, None)?;
-    repo.write_working_files(&graphs)?;
-    let mut formats = repo.config.tracked_files.clone();
-    ensure_graph_formats(&repo, &graphs, &mut formats);
+        .commit_manifest_at(&branch, &manifest, &message, author, now_unix())?;
     repo.set_tracked_files(formats);
-    repo.config.head = branch.to_owned();
     repo.save_config()?;
-    println!("Switched to branch '{branch}' ({})", short_hash(commit));
-    for path in graphs.keys() {
-        println!("  {}", path.display());
+    println!(
+        "[{} {}] {}\n  untracked {} (files left on disk)",
+        branch,
+        short_hash(commit),
+        message,
+        display_paths(&paths)
+    );
+    Ok(())
+}
+
+pub(crate) fn mv(from: &Path, to: &Path, message: Option<&str>, author: Author) -> Result<()> {
+    let mut repo = Repo::open()?;
+    let _lock = repo.lock()?;
+    repo.reload_config()?;
+    repo.ensure_no_pending_merge()?;
+    let branch = repo.config.head.clone();
+    let head = repo
+        .store
+        .branch_commit(&branch)?
+        .ok_or_else(|| anyhow!("current branch '{branch}' has no commits"))?;
+    let manifest = repo.manifest_at_commit(head, None)?;
+    let from_absolute = repo.resolve_repo_path(from, true)?;
+    let from = repo.normalize_manifest_path(&from_absolute)?;
+    let to = repo.normalize_manifest_path(to)?;
+    if from == to {
+        bail!("source and destination are the same path");
     }
+    let snapshot = *manifest
+        .files
+        .get(&from)
+        .ok_or_else(|| anyhow!("{} is not tracked on branch '{branch}'", from.display()))?;
+    if manifest.files.contains_key(&to) {
+        bail!("{} is already tracked", to.display());
+    }
+    let to_absolute = repo.resolve_repo_path(&to, false)?;
+    if to_absolute.exists() {
+        bail!("destination {} already exists", to.display());
+    }
+    let source_format = repo
+        .format_for_path(&from)
+        .or_else(|| Format::from_path(&from))
+        .unwrap_or(Format::for_graph(&repo.store.read_snapshot(snapshot)?));
+    if let Some(destination_format) = Format::from_path(&to) {
+        if destination_format != source_format {
+            bail!(
+                "cannot rename {} ({}) to {} ({})",
+                from.display(),
+                source_format.id(),
+                to.display(),
+                destination_format.id()
+            );
+        }
+    }
+
+    if let Some(parent) = to_absolute.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    fs::rename(&from_absolute, &to_absolute)
+        .with_context(|| format!("could not rename {}", from.display()))?;
+
+    let mut new_manifest = manifest.files.clone();
+    new_manifest.remove(&from);
+    new_manifest.insert(to.clone(), snapshot);
+    let new_manifest = Manifest::new(new_manifest);
+    let formats = repo.formats_for_manifest(&new_manifest)?;
+    let message = message
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Rename {} to {}", from.display(), to.display()));
+    let commit =
+        match repo
+            .store
+            .commit_manifest_at(&branch, &new_manifest, &message, author, now_unix())
+        {
+            Ok(commit) => commit,
+            Err(error) => {
+                let _ = fs::rename(&to_absolute, &from_absolute);
+                return Err(error.into());
+            }
+        };
+    repo.set_tracked_files(formats);
+    repo.save_config()?;
+    prune_empty_parents(&repo, &from_absolute);
+    println!(
+        "[{} {}] {}\n  renamed {} → {}",
+        branch,
+        short_hash(commit),
+        message,
+        from.display(),
+        to.display()
+    );
     Ok(())
 }
 
@@ -297,9 +481,10 @@ pub(crate) fn status() -> Result<()> {
     if dirty {
         println!("Changes not checkpointed: {dirty_changes}");
     } else {
+        let count = repo.config.tracked_files.len();
         println!(
-            "Working tree clean ({} files)",
-            repo.config.tracked_files.len()
+            "Working tree clean ({count} file{})",
+            if count == 1 { "" } else { "s" }
         );
     }
     Ok(())
@@ -339,7 +524,7 @@ pub(crate) fn merge(target_branch: &str, message: Option<&str>, author: Author) 
     };
     let result = repo.compute_merge_state(&state)?;
     repo.write_working_files(&result.files)?;
-    let mut formats = repo.config.tracked_files.clone();
+    let mut formats = BTreeMap::new();
     ensure_graph_formats(&repo, &result.files, &mut formats);
     repo.set_tracked_files(formats);
     repo.save_config()?;
@@ -439,7 +624,7 @@ fn resolve_vgit(conflict_index: usize, ours: bool) -> Result<u8> {
 
     let result = repo.compute_merge_state(&state)?;
     repo.write_working_files(&result.files)?;
-    let mut formats = repo.config.tracked_files.clone();
+    let mut formats = BTreeMap::new();
     ensure_graph_formats(&repo, &result.files, &mut formats);
     repo.set_tracked_files(formats);
     repo.save_config()?;
@@ -508,7 +693,53 @@ pub(crate) fn undo() -> Result<()> {
                             "vgit: branch restored, but working files were not updated: {error:#}"
                         );
                     } else {
-                        let mut formats = repo.config.tracked_files.clone();
+                        let mut formats = BTreeMap::new();
+                        ensure_graph_formats(&repo, &graphs, &mut formats);
+                        repo.set_tracked_files(formats);
+                        repo.save_config()?;
+                    }
+                }
+            }
+            println!(
+                "Branch '{}' now points at {}.",
+                entry.branch,
+                short_hash(commit)
+            );
+        } else {
+            println!("Branch '{}' no longer has commits.", entry.branch);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn redo() -> Result<()> {
+    let mut repo = Repo::open()?;
+    let _lock = repo.lock()?;
+    repo.reload_config()?;
+    repo.ensure_no_pending_merge()?;
+    let Some(entry) = repo.store.redo_last()? else {
+        println!("Nothing to redo.");
+        return Ok(());
+    };
+
+    println!(
+        "Redid {} on branch '{}'.",
+        operation_label(entry.operation),
+        entry.branch
+    );
+    if entry.branch == repo.config.head {
+        if let Some(commit) = repo.store.branch_commit(&repo.config.head)? {
+            if matches!(
+                entry.operation,
+                OperationKind::Commit | OperationKind::Merge
+            ) {
+                if let Ok(graphs) = repo.graphs_at_commit(commit, None) {
+                    if let Err(error) = repo.write_working_files(&graphs) {
+                        eprintln!(
+                            "vgit: branch restored, but working files were not updated: {error:#}"
+                        );
+                    } else {
+                        let mut formats = BTreeMap::new();
                         ensure_graph_formats(&repo, &graphs, &mut formats);
                         repo.set_tracked_files(formats);
                         repo.save_config()?;
@@ -1048,19 +1279,76 @@ fn print_conflict_list_stdout(conflicts: &[FileConflict]) {
     }
 }
 
-fn ensure_manifest_formats(
+fn normalize_lifecycle_paths(repo: &Repo, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    for file in files {
+        paths.insert(repo.normalize_manifest_path(file)?);
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn display_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn dirty_working_files_for(
     repo: &Repo,
     manifest: &BTreeMap<PathBuf, vgit_core::SnapshotHash>,
-    formats: &mut BTreeMap<PathBuf, Format>,
-) {
-    for (path, snapshot) in manifest {
-        if formats.contains_key(path) {
+    paths: &[PathBuf],
+    missing_is_dirty: bool,
+) -> Result<Vec<PathBuf>> {
+    let mut dirty = Vec::new();
+    for path in paths {
+        let Some(snapshot) = manifest.get(path) else {
+            continue;
+        };
+        let absolute = repo.resolve_repo_path(path, false)?;
+        if !absolute.is_file() {
+            if missing_is_dirty {
+                dirty.push(path.clone());
+            }
             continue;
         }
-        if let Some(format) = Format::from_path(path) {
-            formats.insert(path.clone(), format);
-        } else if let Ok(graph) = repo.store.read_snapshot(*snapshot) {
-            formats.insert(path.clone(), Format::for_graph(&graph));
+        match repo.read_working_graph(path) {
+            Ok((_, working)) => {
+                let committed = repo.store.read_snapshot(*snapshot)?;
+                if !diff(&committed, &working).is_empty() {
+                    dirty.push(path.clone());
+                }
+            }
+            Err(_) => dirty.push(path.clone()),
+        }
+    }
+    Ok(dirty)
+}
+
+fn remove_working_file(repo: &Repo, path: &Path) -> Result<bool> {
+    let absolute = repo.resolve_repo_path(path, false)?;
+    match fs::remove_file(&absolute) {
+        Ok(()) => {
+            prune_empty_parents(repo, &absolute);
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("could not remove {}", absolute.display()))
+        }
+    }
+}
+
+fn prune_empty_parents(repo: &Repo, path: &Path) {
+    let mut current = path.parent();
+    while let Some(directory) = current {
+        if directory == repo.root || !directory.starts_with(&repo.root) {
+            break;
+        }
+        match fs::remove_dir(directory) {
+            Ok(()) => current = directory.parent(),
+            Err(_) => break,
         }
     }
 }

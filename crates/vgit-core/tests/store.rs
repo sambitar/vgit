@@ -287,6 +287,59 @@ fn concurrent_checkpoints_do_not_lose_updates() {
 }
 
 #[test]
+fn undo_and_redo_survive_reopen_without_duplicating_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let first;
+    let second;
+    {
+        let store = Store::init(directory.path()).unwrap();
+        first = store
+            .commit_at("main", &scene("#ff0000"), "first", human(), 10)
+            .unwrap();
+        second = store
+            .commit_at("main", &scene("#00ff00"), "second", human(), 20)
+            .unwrap();
+    }
+
+    let store = Store::open(directory.path()).unwrap();
+    let undone = store.undo_last().unwrap().unwrap();
+    assert_eq!(undone.after, Some(second));
+    assert_eq!(store.branch_commit("main").unwrap(), Some(first));
+    assert_eq!(store.oplog().unwrap().len(), 1);
+    drop(store);
+
+    let store = Store::open(directory.path()).unwrap();
+    let redone = store.redo_last().unwrap().unwrap();
+    assert_eq!(redone.after, Some(second));
+    assert_eq!(store.branch_commit("main").unwrap(), Some(second));
+    assert_eq!(store.oplog().unwrap().len(), 2);
+    assert!(store.redo_last().unwrap().is_none());
+    drop(store);
+
+    let store = Store::open(directory.path()).unwrap();
+    assert_eq!(store.branch_commit("main").unwrap(), Some(second));
+    assert_eq!(store.oplog().unwrap().len(), 2);
+}
+
+#[test]
+fn a_new_mutation_clears_the_redo_stack() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::init(directory.path()).unwrap();
+    store
+        .commit_at("main", &scene("#ff0000"), "first", human(), 10)
+        .unwrap();
+    let second = store
+        .commit_at("main", &scene("#00ff00"), "second", human(), 20)
+        .unwrap();
+    store.undo_last().unwrap().unwrap();
+    store
+        .commit_at("main", &scene("#0000ff"), "third", human(), 30)
+        .unwrap();
+    assert!(store.redo_last().unwrap().is_none());
+    assert_ne!(store.branch_commit("main").unwrap(), Some(second));
+}
+
+#[test]
 fn repository_layout_is_created_and_reopenable() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::init(directory.path()).unwrap();

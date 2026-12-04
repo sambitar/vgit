@@ -1,4 +1,4 @@
-use vgit_adapters::{SvgAdapter, TEXT_PROP};
+use vgit_adapters::{SvgAdapter, TEXT_NODE_KIND, TEXT_PROP};
 use vgit_core::{NodeId, PropValue, ResolutionChoice, SceneAdapter, merge};
 
 const BASE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" id="canvas" width="100" height="80">
@@ -205,4 +205,44 @@ fn rejects_non_svg_roots_and_duplicate_ids() {
             br##"<svg xmlns="http://www.w3.org/2000/svg"><rect id="same"/><circle id="same"/></svg>"##
         )
         .is_err());
+}
+
+#[test]
+fn mixed_text_and_tspan_round_trip_preserves_order() {
+    let source = r##"<svg xmlns="http://www.w3.org/2000/svg" id="canvas"><text id="label">Hello <tspan fill="red">world</tspan>!</text></svg>"##;
+    let adapter = SvgAdapter::new();
+    let graph = adapter.parse(source.as_bytes()).unwrap();
+    let label = graph.node(&NodeId::from("label")).unwrap();
+    assert!(!label.props.contains_key(TEXT_PROP));
+    let kinds: Vec<&str> = label
+        .children
+        .iter()
+        .map(|id| graph.node(id).unwrap().kind.as_str())
+        .collect();
+    assert_eq!(kinds, vec![TEXT_NODE_KIND, "tspan", TEXT_NODE_KIND]);
+    let runs: Vec<&str> = label
+        .children
+        .iter()
+        .filter_map(|id| graph.node(id))
+        .filter(|node| node.kind == TEXT_NODE_KIND)
+        .filter_map(|node| node.props.get(TEXT_PROP).and_then(PropValue::as_str))
+        .collect();
+    assert_eq!(runs, vec!["Hello ", "!"]);
+
+    let serialized = String::from_utf8(adapter.serialize(&graph).unwrap()).unwrap();
+    assert!(
+        serialized.contains("<text id=\"label\">Hello <tspan fill=\"red\">world</tspan>!</text>")
+    );
+    let reparsed = adapter.parse(serialized.as_bytes()).unwrap();
+    assert_eq!(graph, reparsed);
+}
+
+#[test]
+fn mixed_content_with_multiple_children_never_reorders_text_runs() {
+    let source = r##"<svg xmlns="http://www.w3.org/2000/svg"><text id="t"><tspan>A</tspan> + <tspan>B</tspan> = C</text></svg>"##;
+    let adapter = SvgAdapter::new();
+    let graph = adapter.parse(source.as_bytes()).unwrap();
+    let serialized = String::from_utf8(adapter.serialize(&graph).unwrap()).unwrap();
+    assert!(serialized.contains("<text id=\"t\"><tspan>A</tspan> + <tspan>B</tspan> = C</text>"));
+    assert_eq!(adapter.parse(serialized.as_bytes()).unwrap(), graph);
 }

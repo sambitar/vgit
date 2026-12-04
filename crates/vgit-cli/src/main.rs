@@ -46,14 +46,50 @@ enum Command {
     /// List branches, or create a branch at the current HEAD.
     Branch { name: Option<String> },
 
-    /// Switch branches and replace the tracked working file.
-    Switch { branch: String },
+    /// Switch branches, restoring the target manifest and removing files absent there.
+    Switch {
+        branch: String,
+        /// Force the switch even when tracked working files have unsaved changes.
+        #[arg(long)]
+        force: bool,
+    },
 
     /// Show commit history for the current branch.
     Log,
 
-    /// Show branch, tracked file, and semantic working-tree status.
+    /// Show branch, tracked files, and semantic working-tree status.
     Status,
+
+    /// Delete tracked files from the working tree and manifest.
+    Rm {
+        files: Vec<PathBuf>,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(long, value_enum, default_value_t = AuthorArg::Human)]
+        author: AuthorArg,
+        /// Delete even if a file has uncheckpointed semantic changes.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Rename a tracked visual file and move its manifest entry.
+    Mv {
+        from: PathBuf,
+        to: PathBuf,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(long, value_enum, default_value_t = AuthorArg::Human)]
+        author: AuthorArg,
+    },
+
+    /// Remove files from tracking/manifest while leaving them on disk.
+    Untrack {
+        files: Vec<PathBuf>,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(long, value_enum, default_value_t = AuthorArg::Human)]
+        author: AuthorArg,
+    },
 
     /// Merge another branch into the current branch.
     Merge {
@@ -80,6 +116,9 @@ enum Command {
 
     /// Undo the latest commit, branch, or merge operation.
     Undo,
+
+    /// Redo the most recently undone operation.
+    Redo,
 
     /// Semantically diff two files.
     Diff {
@@ -179,8 +218,8 @@ fn run(cli: Cli) -> Result<u8> {
             commands::branch(name.as_deref())?;
             Ok(0)
         }
-        Command::Switch { branch } => {
-            commands::switch(&branch)?;
+        Command::Switch { branch, force } => {
+            commands::switch(&branch, force)?;
             Ok(0)
         }
         Command::Log => {
@@ -189,6 +228,32 @@ fn run(cli: Cli) -> Result<u8> {
         }
         Command::Status => {
             commands::status()?;
+            Ok(0)
+        }
+        Command::Rm {
+            files,
+            message,
+            author,
+            force,
+        } => {
+            commands::rm(&files, message.as_deref(), author.into_author(), force)?;
+            Ok(0)
+        }
+        Command::Mv {
+            from,
+            to,
+            message,
+            author,
+        } => {
+            commands::mv(&from, &to, message.as_deref(), author.into_author())?;
+            Ok(0)
+        }
+        Command::Untrack {
+            files,
+            message,
+            author,
+        } => {
+            commands::untrack(&files, message.as_deref(), author.into_author())?;
             Ok(0)
         }
         Command::Merge {
@@ -203,6 +268,10 @@ fn run(cli: Cli) -> Result<u8> {
         } => commands::resolve(conflict_index, ours, theirs),
         Command::Undo => {
             commands::undo()?;
+            Ok(0)
+        }
+        Command::Redo => {
+            commands::redo()?;
             Ok(0)
         }
         Command::Diff {

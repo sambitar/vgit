@@ -218,7 +218,8 @@ fn tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "branch": {"type": "string", "description": "Branch to switch to."}
+                        "branch": {"type": "string", "description": "Branch to switch to."},
+                        "force": {"type": "boolean", "default": false, "description": "Discard unsaved tracked-file changes and overwrite untracked collisions."}
                     },
                     "required": ["branch"],
                     "additionalProperties": false

@@ -185,25 +185,23 @@ impl Service {
 
     fn switch(&self, args: SwitchArgs) -> Result<Value> {
         let mut repo = self.repo()?;
-        let _lock = repo.lock()?;
-        repo.reload_config()?;
-        repo.ensure_no_pending_merge()?;
-        let commit = repo
-            .store
-            .branch_commit(&args.branch)?
-            .ok_or_else(|| anyhow!("branch '{}' does not exist or has no commits", args.branch))?;
-        let graphs = repo.graphs_at_commit(commit, None)?;
-        repo.write_working_files(&graphs)?;
-        let formats = formats_for_graphs(&repo, &graphs);
-        repo.set_tracked_files(formats);
-        repo.config.head = args.branch.clone();
-        repo.save_config()?;
-        let files = file_list(&graphs);
+        let outcome = repo.switch_branch(&args.branch, args.force)?;
+        let files: Vec<Value> = outcome
+            .restored
+            .iter()
+            .map(|path| {
+                json!({
+                    "path": path.to_string_lossy().replace('\\', "/"),
+                    "format": repo.format_for_path(path).map(|format| format.id()),
+                })
+            })
+            .collect();
         Ok(json!({
             "branch": args.branch,
-            "head_commit": commit.to_hex(),
-            "head_commit_short": short_hash(commit),
+            "head_commit": outcome.commit.to_hex(),
+            "head_commit_short": short_hash(outcome.commit),
             "files": files,
+            "removed": outcome.removed.iter().map(|path| path.to_string_lossy().replace('\\', "/")).collect::<Vec<_>>(),
         }))
     }
 
@@ -236,12 +234,10 @@ impl Service {
         };
 
         let mut manifest_files = previous_manifest.files.clone();
-        let mut target_formats = BTreeMap::new();
         let mut parsed = Vec::new();
         for path in &paths {
-            let (format, graph) = repo.read_working_graph(path)?;
+            let (_, graph) = repo.read_working_graph(path)?;
             manifest_files.insert(path.clone(), repo.store.write_snapshot(&graph)?);
-            target_formats.insert(path.clone(), format);
             parsed.push((path.clone(), graph));
         }
         let manifest = Manifest::new(manifest_files);
@@ -253,8 +249,7 @@ impl Service {
             now_unix(),
         )?;
 
-        let mut formats = repo.config.tracked_files.clone();
-        formats.extend(target_formats);
+        let formats = repo.formats_for_manifest(&manifest)?;
         repo.set_tracked_files(formats);
         repo.save_config()?;
 
@@ -574,8 +569,7 @@ impl Service {
             Author::agent(AGENT_NAME),
             now_unix(),
         )?;
-        let mut formats = repo.config.tracked_files.clone();
-        formats.insert(path.clone(), Format::for_graph(&graph));
+        let formats = repo.formats_for_manifest(&manifest)?;
         repo.set_tracked_files(formats);
         repo.save_config()?;
         Ok(json!({
@@ -1212,6 +1206,8 @@ struct BranchArgs {
 #[serde(deny_unknown_fields)]
 struct SwitchArgs {
     branch: String,
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Debug, Deserialize)]

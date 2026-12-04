@@ -15,6 +15,10 @@ use crate::graph::SceneGraph;
 use crate::ids::BlobHash;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TXN_COUNTER: AtomicU64 = AtomicU64::new(0);
+const TXN_VERSION: u32 = 1;
+const TXN_FILE: &str = "txn.json";
+const REDO_FILE: &str = "redo.json";
 static REPOSITORY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 thread_local! {
@@ -158,6 +162,40 @@ pub struct OplogEntry {
     pub before: Option<BlobHash>,
     pub after: Option<BlobHash>,
     pub timestamp: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txn: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BranchChange {
+    branch: String,
+    before: Option<BlobHash>,
+    after: Option<BlobHash>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TransactionJournal {
+    version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<BranchChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oplog_append: Option<OplogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oplog_remove_last: Option<OplogEntry>,
+    #[serde(default)]
+    files: BTreeMap<String, Option<String>>,
+}
+
+impl TransactionJournal {
+    fn new() -> Self {
+        Self {
+            version: TXN_VERSION,
+            branch: None,
+            oplog_append: None,
+            oplog_remove_last: None,
+            files: BTreeMap::new(),
+        }
+    }
 }
 
 /// Repository-local content-addressed object store and operation log.
@@ -179,6 +217,8 @@ pub struct Store {
     refs_dir: PathBuf,
     oplog_path: PathBuf,
     lock_path: PathBuf,
+    txn_path: PathBuf,
+    redo_path: PathBuf,
 }
 
 impl Store {
@@ -195,6 +235,7 @@ impl Store {
         if !store.lock_path.exists() {
             write_file(&store.lock_path, b"")?;
         }
+        drop(store.lock()?);
         Ok(store)
     }
 
@@ -219,6 +260,7 @@ impl Store {
                 ),
             });
         }
+        drop(store.lock()?);
         Ok(store)
     }
 
@@ -230,6 +272,8 @@ impl Store {
             refs_dir: vgit_dir.join("refs").join("heads"),
             oplog_path: vgit_dir.join("oplog.jsonl"),
             lock_path: vgit_dir.join("lock"),
+            txn_path: vgit_dir.join(TXN_FILE),
+            redo_path: vgit_dir.join(REDO_FILE),
             vgit_dir,
         }
     }
@@ -271,12 +315,17 @@ impl Store {
         HELD_REPOSITORY_LOCKS.with(|locks| {
             locks.borrow_mut().insert(path.clone(), 1);
         });
-        Ok(RepoLock {
+        let lock_guard = RepoLock {
             path,
             file: Some(file),
             guard: Some(guard),
             nested: false,
-        })
+        };
+        if let Err(error) = self.recover_transaction() {
+            drop(lock_guard);
+            return Err(error);
+        }
+        Ok(lock_guard)
     }
 
     pub fn repo_path(&self) -> &Path {
@@ -354,11 +403,6 @@ impl Store {
 
     /// Writes a deterministic multi-file manifest tree.
     pub fn write_manifest(&self, manifest: &Manifest) -> Result<BlobHash> {
-        if manifest.files.is_empty() {
-            return Err(Error::InvalidOperation(
-                "a manifest must contain at least one file".to_owned(),
-            ));
-        }
         for (path, snapshot) in &manifest.files {
             validate_manifest_path(path)?;
             if !self.has_blob(*snapshot) {
@@ -387,6 +431,15 @@ impl Store {
             }
         }
         Ok(manifest)
+    }
+
+    fn primary_snapshot_for_empty_manifest(&self, parent: Option<BlobHash>) -> Result<BlobHash> {
+        let parent = parent.ok_or_else(|| {
+            Error::InvalidOperation(
+                "cannot create an empty manifest without an existing parent commit".to_owned(),
+            )
+        })?;
+        Ok(self.read_commit(parent)?.snapshot)
     }
 
     /// Writes a commit object without moving a branch or touching the oplog.
@@ -431,14 +484,23 @@ impl Store {
             )));
         }
         self.read_commit(at)?;
-        self.set_branch_ref_checked(&name, None, Some(at))?;
-        self.append_op(OplogEntry {
+        let timestamp = now_unix();
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: name.clone(),
+            before: None,
+            after: Some(at),
+        });
+        journal.oplog_append = Some(OplogEntry {
             operation: OperationKind::BranchCreate,
             branch: name,
             before: None,
             after: Some(at),
-            timestamp: now_unix(),
-        })
+            timestamp,
+            txn: Some(new_txn_id()),
+        });
+        journal.files.insert(REDO_FILE.to_owned(), None);
+        self.execute_transaction(journal)
     }
 
     pub fn delete_branch(&self, name: &str) -> Result<BlobHash> {
@@ -447,14 +509,23 @@ impl Store {
         let current = self
             .branch_commit(&name)?
             .ok_or_else(|| Error::InvalidOperation(format!("branch {name:?} does not exist")))?;
-        self.set_branch_ref_checked(&name, Some(current), None)?;
-        self.append_op(OplogEntry {
+        let timestamp = now_unix();
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: name.clone(),
+            before: Some(current),
+            after: None,
+        });
+        journal.oplog_append = Some(OplogEntry {
             operation: OperationKind::BranchDelete,
             branch: name,
             before: Some(current),
             after: None,
-            timestamp: now_unix(),
-        })?;
+            timestamp,
+            txn: Some(new_txn_id()),
+        });
+        journal.files.insert(REDO_FILE.to_owned(), None);
+        self.execute_transaction(journal)?;
         Ok(current)
     }
 
@@ -526,14 +597,22 @@ impl Store {
             message: message.into(),
         };
         let hash = self.write_commit(&commit)?;
-        self.set_branch_ref_checked(&branch, before, Some(hash))?;
-        self.append_op(OplogEntry {
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: branch.clone(),
+            before,
+            after: Some(hash),
+        });
+        journal.oplog_append = Some(OplogEntry {
             operation: OperationKind::Commit,
             branch,
             before,
             after: Some(hash),
             timestamp,
-        })?;
+            txn: Some(new_txn_id()),
+        });
+        journal.files.insert(REDO_FILE.to_owned(), None);
+        self.execute_transaction(journal)?;
         Ok(hash)
     }
 
@@ -560,11 +639,10 @@ impl Store {
         let branch = validate_branch_name(branch)?;
         let before = self.branch_commit(&branch)?;
         let tree = self.write_manifest(manifest)?;
-        let primary = *manifest
-            .files
-            .values()
-            .next()
-            .ok_or_else(|| Error::InvalidOperation("empty manifest".to_owned()))?;
+        let primary = match manifest.files.values().next() {
+            Some(snapshot) => *snapshot,
+            None => self.primary_snapshot_for_empty_manifest(before)?,
+        };
         let parents = before.into_iter().collect();
         let commit = Commit {
             snapshot: primary,
@@ -575,14 +653,22 @@ impl Store {
             message: message.into(),
         };
         let hash = self.write_commit(&commit)?;
-        self.set_branch_ref_checked(&branch, before, Some(hash))?;
-        self.append_op(OplogEntry {
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: branch.clone(),
+            before,
+            after: Some(hash),
+        });
+        journal.oplog_append = Some(OplogEntry {
             operation: OperationKind::Commit,
             branch,
             before,
             after: Some(hash),
             timestamp,
-        })?;
+            txn: Some(new_txn_id()),
+        });
+        journal.files.insert(REDO_FILE.to_owned(), None);
+        self.execute_transaction(journal)?;
         Ok(hash)
     }
 
@@ -630,14 +716,22 @@ impl Store {
             message: message.into(),
         };
         let hash = self.write_commit(&commit)?;
-        self.set_branch_ref_checked(&branch, Some(before), Some(hash))?;
-        self.append_op(OplogEntry {
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: branch.clone(),
+            before: Some(before),
+            after: Some(hash),
+        });
+        journal.oplog_append = Some(OplogEntry {
             operation: OperationKind::Merge,
             branch,
             before: Some(before),
             after: Some(hash),
             timestamp,
-        })?;
+            txn: Some(new_txn_id()),
+        });
+        journal.files.insert(REDO_FILE.to_owned(), None);
+        self.execute_transaction(journal)?;
         Ok(hash)
     }
 
@@ -675,11 +769,10 @@ impl Store {
         parents.dedup();
 
         let tree = self.write_manifest(manifest)?;
-        let primary = *manifest
-            .files
-            .values()
-            .next()
-            .ok_or_else(|| Error::InvalidOperation("empty manifest".to_owned()))?;
+        let primary = match manifest.files.values().next() {
+            Some(snapshot) => *snapshot,
+            None => self.primary_snapshot_for_empty_manifest(Some(before))?,
+        };
         let commit = Commit {
             snapshot: primary,
             tree: Some(tree),
@@ -689,14 +782,22 @@ impl Store {
             message: message.into(),
         };
         let hash = self.write_commit(&commit)?;
-        self.set_branch_ref_checked(&branch, Some(before), Some(hash))?;
-        self.append_op(OplogEntry {
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: branch.clone(),
+            before: Some(before),
+            after: Some(hash),
+        });
+        journal.oplog_append = Some(OplogEntry {
             operation: OperationKind::Merge,
             branch,
             before: Some(before),
             after: Some(hash),
             timestamp,
-        })?;
+            txn: Some(new_txn_id()),
+        });
+        journal.files.insert(REDO_FILE.to_owned(), None);
+        self.execute_transaction(journal)?;
         Ok(hash)
     }
 
@@ -719,11 +820,27 @@ impl Store {
         Ok(entries)
     }
 
-    /// Undoes the most recent commit/branch/merge operation by restoring the
-    /// affected branch ref and removing the entry from the oplog.
+    /// Writes one top-level control file under `.vgit/` through the transaction
+    /// journal. Used by the CLI/MCP for config and merge-state persistence.
+    pub fn write_control_file(&self, relative: &str, bytes: Option<&[u8]>) -> Result<()> {
+        let _lock = self.lock()?;
+        let content = match bytes {
+            Some(bytes) => Some(
+                String::from_utf8(bytes.to_vec())
+                    .map_err(|_| Error::Serialize("control file is not UTF-8".to_owned()))?,
+            ),
+            None => None,
+        };
+        let mut journal = TransactionJournal::new();
+        journal.files.insert(relative.to_owned(), content);
+        self.execute_transaction(journal)
+    }
+
+    /// Undoes the most recent commit/branch/merge operation and stores it for a
+    /// later redo.
     ///
-    /// A second call undoes the preceding operation, so this is a true one-step
-    /// undo that can be applied repeatedly. Immutable objects are retained.
+    /// The branch ref, oplog truncation, and redo stack update are committed as
+    /// one journalled transaction.
     pub fn undo_last(&self) -> Result<Option<OplogEntry>> {
         let _lock = self.lock()?;
         let mut entries = self.oplog()?;
@@ -734,15 +851,250 @@ impl Store {
         if let Some(hash) = entry.before {
             self.read_commit(hash)?;
         }
-        self.set_branch_ref_checked(&entry.branch, entry.after, entry.before)?;
+        let mut redo = self.read_redo_stack()?;
+        redo.push(entry.clone());
+        let redo_json = serde_json::to_string_pretty(&redo)?;
 
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: entry.branch.clone(),
+            before: entry.after,
+            after: entry.before,
+        });
+        journal.oplog_remove_last = Some(entry.clone());
+        journal.files.insert(REDO_FILE.to_owned(), Some(redo_json));
+        self.execute_transaction(journal)?;
+        Ok(Some(entry))
+    }
+
+    /// Re-applies the most recently undone operation. The redo stack is
+    /// persisted in `.vgit/redo.json` and survives process restarts.
+    pub fn redo_last(&self) -> Result<Option<OplogEntry>> {
+        let _lock = self.lock()?;
+        let mut redo = self.read_redo_stack()?;
+        let Some(entry) = redo.pop() else {
+            return Ok(None);
+        };
+
+        let mut replayed = entry.clone();
+        replayed.txn = Some(new_txn_id());
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: entry.branch.clone(),
+            before: entry.before,
+            after: entry.after,
+        });
+        journal.oplog_append = Some(replayed);
+        journal.files.insert(
+            REDO_FILE.to_owned(),
+            if redo.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string_pretty(&redo)?)
+            },
+        );
+        self.execute_transaction(journal)?;
+        Ok(Some(entry))
+    }
+
+    fn read_redo_stack(&self) -> Result<Vec<OplogEntry>> {
+        match fs::read(&self.redo_path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(Error::io(&self.redo_path, error)),
+        }
+    }
+
+    fn execute_transaction(&self, journal: TransactionJournal) -> Result<()> {
+        if journal.version != TXN_VERSION {
+            return Err(Error::InvalidOperation(format!(
+                "unsupported transaction version {}",
+                journal.version
+            )));
+        }
+        for relative in journal.files.keys() {
+            self.control_file_path(relative)?;
+        }
+        self.write_txn_journal(&journal)?;
+        self.apply_transaction(&journal)?;
+        self.remove_txn_journal()
+    }
+
+    fn write_txn_journal(&self, journal: &TransactionJournal) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(journal)?;
+        write_atomic(&self.txn_path, &bytes)
+    }
+
+    fn recover_transaction(&self) -> Result<()> {
+        if !self.txn_path.is_file() {
+            return Ok(());
+        }
+        let bytes = fs::read(&self.txn_path).map_err(|error| Error::io(&self.txn_path, error))?;
+        let journal: TransactionJournal = serde_json::from_slice(&bytes)?;
+        if journal.version != TXN_VERSION {
+            return Err(Error::InvalidOperation(format!(
+                "unsupported transaction version {} in {}",
+                journal.version,
+                self.txn_path.display()
+            )));
+        }
+        self.apply_transaction(&journal)?;
+        self.remove_txn_journal()
+    }
+
+    fn apply_transaction(&self, journal: &TransactionJournal) -> Result<()> {
+        for (relative, content) in &journal.files {
+            let path = self.control_file_path(relative)?;
+            match content {
+                Some(content) => write_atomic(&path, content.as_bytes())?,
+                None => match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(Error::io(&path, error)),
+                },
+            }
+        }
+        if let Some(branch) = &journal.branch {
+            self.apply_branch_change(branch)?;
+        }
+        if let Some(entry) = &journal.oplog_remove_last {
+            self.apply_oplog_remove(entry)?;
+        }
+        if let Some(entry) = &journal.oplog_append {
+            self.apply_oplog_append(entry)?;
+        }
+        Ok(())
+    }
+
+    fn control_file_path(&self, relative: &str) -> Result<PathBuf> {
+        let path = Path::new(relative);
+        let mut components = path.components();
+        let Some(Component::Normal(name)) = components.next() else {
+            return Err(Error::InvalidOperation(format!(
+                "invalid transaction control path {relative:?}"
+            )));
+        };
+        if components.next().is_some() || name.is_empty() {
+            return Err(Error::InvalidOperation(format!(
+                "transaction control paths must be top-level .vgit files, got {relative:?}"
+            )));
+        }
+        let name_string = name.to_string_lossy();
+        if matches!(name_string.as_ref(), "txn.json" | "lock" | "oplog.jsonl")
+            || name_string.starts_with('.')
+        {
+            return Err(Error::InvalidOperation(format!(
+                "reserved repository file cannot be a control transaction: {relative:?}"
+            )));
+        }
+        Ok(self.vgit_dir.join(name))
+    }
+
+    fn apply_branch_change(&self, change: &BranchChange) -> Result<()> {
+        let current = self.branch_commit(&change.branch)?;
+        if current == change.after {
+            return Ok(());
+        }
+        if current != change.before {
+            return Err(Error::ConcurrentModification(format!(
+                "branch {:?} moved unexpectedly while applying transaction (expected {}, found {})",
+                change.branch,
+                display_head(change.before),
+                display_head(current)
+            )));
+        }
+        self.set_branch_ref_checked(&change.branch, change.before, change.after)
+    }
+
+    fn apply_oplog_append(&self, entry: &OplogEntry) -> Result<()> {
+        let (mut entries, repair) = self.read_oplog_tolerant()?;
+        let already_applied = match &entry.txn {
+            Some(txn) => entries
+                .iter()
+                .any(|existing| existing.txn.as_deref() == Some(txn.as_str())),
+            None => entries.last() == Some(entry),
+        };
+        if already_applied {
+            if repair {
+                self.write_oplog_entries(&entries)?;
+            }
+            return Ok(());
+        }
+        if repair {
+            entries.push(entry.clone());
+            self.write_oplog_entries(&entries)
+        } else {
+            self.append_op(entry.clone())
+        }
+    }
+
+    fn apply_oplog_remove(&self, target: &OplogEntry) -> Result<()> {
+        let (mut entries, repair) = self.read_oplog_tolerant()?;
+        if entries.last() == Some(target) {
+            entries.pop();
+            return self.write_oplog_entries(&entries);
+        }
+        // The target is already absent: the crash happened after the oplog
+        // rewrite. Just repair a partial trailing line if needed.
+        if repair {
+            self.write_oplog_entries(&entries)?;
+        }
+        Ok(())
+    }
+
+    fn read_oplog_tolerant(&self) -> Result<(Vec<OplogEntry>, bool)> {
+        let bytes = match fs::read(&self.oplog_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), false));
+            }
+            Err(error) => return Err(Error::io(&self.oplog_path, error)),
+        };
+        let text = String::from_utf8(bytes)
+            .map_err(|_| Error::NotFound("oplog is not valid UTF-8".to_owned()))?;
+        let lines: Vec<&str> = text.split('\n').collect();
+        let last_nonempty = lines.iter().rposition(|line| !line.trim().is_empty());
+        let mut entries = Vec::new();
+        let mut repair = !text.is_empty() && !text.ends_with('\n');
+        for (index, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<OplogEntry>(line) {
+                Ok(entry) => entries.push(entry),
+                Err(_) if Some(index) == last_nonempty && repair => {
+                    repair = true;
+                    break;
+                }
+                Err(error) => {
+                    return Err(Error::NotFound(format!(
+                        "malformed oplog entry on line {}: {error}",
+                        index + 1
+                    )));
+                }
+            }
+        }
+        Ok((entries, repair))
+    }
+
+    fn write_oplog_entries(&self, entries: &[OplogEntry]) -> Result<()> {
         let mut contents = Vec::new();
-        for entry in &entries {
+        for entry in entries {
             serde_json::to_writer(&mut contents, entry)?;
             contents.push(b'\n');
         }
-        write_atomic(&self.oplog_path, &contents)?;
-        Ok(Some(entry))
+        write_atomic(&self.oplog_path, &contents)
+    }
+
+    fn remove_txn_journal(&self) -> Result<()> {
+        match fs::remove_file(&self.txn_path) {
+            Ok(()) => {
+                sync_parent(&self.txn_path);
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(Error::io(&self.txn_path, error)),
+        }
     }
 
     fn append_op(&self, entry: OplogEntry) -> Result<()> {
@@ -908,12 +1260,39 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(".tmp-{}-{counter}", std::process::id()));
-    fs::write(&temp, bytes).map_err(|error| Error::io(&temp, error))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| Error::io(&temp, error))?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::io(&temp, error));
+    }
+    drop(file);
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
         return Err(Error::io(path, error));
     }
+    sync_parent(path);
     Ok(())
+}
+
+fn new_txn_id() -> String {
+    let counter = TXN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}-{counter}", std::process::id())
+}
+
+fn sync_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(directory) = File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
 }
 
 fn now_unix() -> i64 {
@@ -949,5 +1328,316 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::ConcurrentModification(_)));
         assert!(error.to_string().contains("moved unexpectedly"));
+    }
+
+    fn crash_graph() -> SceneGraph {
+        let mut graph = SceneGraph::new("root", "group");
+        graph
+            .add_child(&NodeId::from("root"), SceneNode::new("crash-shape", "rect"))
+            .unwrap();
+        graph
+    }
+
+    fn prepare_commit_journal(
+        store: &Store,
+        message: &str,
+        timestamp: i64,
+    ) -> (TransactionJournal, BlobHash, OplogEntry) {
+        let before = store.branch_commit("main").unwrap().unwrap();
+        let graph = crash_graph();
+        let snapshot = store.write_snapshot(&graph).unwrap();
+        let commit = Commit {
+            snapshot,
+            tree: None,
+            parents: vec![before],
+            author: Author::human("crash-test"),
+            timestamp,
+            message: message.to_owned(),
+        };
+        let after = store.write_commit(&commit).unwrap();
+        let entry = OplogEntry {
+            operation: OperationKind::Commit,
+            branch: "main".to_owned(),
+            before: Some(before),
+            after: Some(after),
+            timestamp,
+            txn: Some(new_txn_id()),
+        };
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: "main".to_owned(),
+            before: Some(before),
+            after: Some(after),
+        });
+        journal.oplog_append = Some(entry.clone());
+        journal.files.insert(REDO_FILE.to_owned(), None);
+        (journal, after, entry)
+    }
+
+    #[test]
+    fn recovers_commit_crash_after_txn_before_ref_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::init(directory.path()).unwrap();
+        store
+            .commit_at("main", &crash_graph(), "base", Author::human("test"), 1)
+            .unwrap();
+        let (journal, after, entry) = prepare_commit_journal(&store, "crash", 2);
+        store.write_txn_journal(&journal).unwrap();
+        drop(store);
+
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.branch_commit("main").unwrap(), Some(after));
+        assert!(!store.vgit_path().join(TXN_FILE).exists());
+        let entries = store.oplog().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.last().unwrap().txn, entry.txn);
+    }
+
+    #[test]
+    fn recovers_commit_crash_after_ref_before_oplog() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::init(directory.path()).unwrap();
+        let before = store
+            .commit_at("main", &crash_graph(), "base", Author::human("test"), 1)
+            .unwrap();
+        let (journal, after, entry) = prepare_commit_journal(&store, "crash", 2);
+        store.write_txn_journal(&journal).unwrap();
+        store
+            .set_branch_ref_checked("main", Some(before), Some(after))
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.branch_commit("main").unwrap(), Some(after));
+        let entries = store.oplog().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.last().unwrap().txn, entry.txn);
+    }
+
+    #[test]
+    fn recovers_commit_crash_after_oplog_before_txn_removal_without_duplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::init(directory.path()).unwrap();
+        let before = store
+            .commit_at("main", &crash_graph(), "base", Author::human("test"), 1)
+            .unwrap();
+        let (journal, after, entry) = prepare_commit_journal(&store, "crash", 2);
+        store.write_txn_journal(&journal).unwrap();
+        store
+            .set_branch_ref_checked("main", Some(before), Some(after))
+            .unwrap();
+        store.append_op(entry.clone()).unwrap();
+        drop(store);
+
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.branch_commit("main").unwrap(), Some(after));
+        assert!(!store.vgit_path().join(TXN_FILE).exists());
+        let entries = store.oplog().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|existing| existing.txn == entry.txn)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn recovers_merge_crash_after_ref_before_oplog() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::init(directory.path()).unwrap();
+        let base = store
+            .commit_at("main", &crash_graph(), "base", Author::human("test"), 1)
+            .unwrap();
+        store.create_branch("feature", base).unwrap();
+        let _feature_tip = store
+            .commit_at(
+                "feature",
+                &crash_graph(),
+                "feature",
+                Author::human("test"),
+                2,
+            )
+            .unwrap();
+        let snapshot = store.write_snapshot(&crash_graph()).unwrap();
+        let merge_commit = Commit {
+            snapshot,
+            tree: None,
+            parents: vec![base, _feature_tip],
+            author: Author::human("test"),
+            timestamp: 3,
+            message: "merge".to_owned(),
+        };
+        let after = store.write_commit(&merge_commit).unwrap();
+        let entry = OplogEntry {
+            operation: OperationKind::Merge,
+            branch: "main".to_owned(),
+            before: Some(base),
+            after: Some(after),
+            timestamp: 3,
+            txn: Some(new_txn_id()),
+        };
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: "main".to_owned(),
+            before: Some(base),
+            after: Some(after),
+        });
+        journal.oplog_append = Some(entry.clone());
+        journal.files.insert(REDO_FILE.to_owned(), None);
+        store.write_txn_journal(&journal).unwrap();
+        store
+            .set_branch_ref_checked("main", Some(base), Some(after))
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.branch_commit("main").unwrap(), Some(after));
+        assert!(
+            store
+                .oplog()
+                .unwrap()
+                .iter()
+                .any(|existing| existing.txn == entry.txn)
+        );
+    }
+
+    #[test]
+    fn recovers_undo_crash_after_ref_before_oplog_and_redo_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::init(directory.path()).unwrap();
+        let first = store
+            .commit_at("main", &crash_graph(), "first", Author::human("test"), 1)
+            .unwrap();
+        let second = store
+            .commit_at("main", &crash_graph(), "second", Author::human("test"), 2)
+            .unwrap();
+        let target = store.oplog().unwrap().last().cloned().unwrap();
+        let mut redo = vec![target.clone()];
+        let redo_json = serde_json::to_string_pretty(&redo).unwrap();
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: "main".to_owned(),
+            before: Some(second),
+            after: Some(first),
+        });
+        journal.oplog_remove_last = Some(target);
+        journal.files.insert(REDO_FILE.to_owned(), Some(redo_json));
+        store.write_txn_journal(&journal).unwrap();
+        store
+            .set_branch_ref_checked("main", Some(second), Some(first))
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.branch_commit("main").unwrap(), Some(first));
+        assert_eq!(store.oplog().unwrap().len(), 1);
+        assert_eq!(store.read_redo_stack().unwrap().len(), 1);
+        redo.clear();
+    }
+
+    #[test]
+    fn recovers_file_only_control_transaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::init(directory.path()).unwrap();
+        let mut journal = TransactionJournal::new();
+        journal.files.insert(
+            "config.json".to_owned(),
+            Some("{\"head\":\"main\"}".to_owned()),
+        );
+        store.write_txn_journal(&journal).unwrap();
+        drop(store);
+
+        let store = Store::open(directory.path()).unwrap();
+        let contents = fs::read_to_string(store.vgit_path().join("config.json")).unwrap();
+        assert!(contents.contains("\"main\""));
+        assert!(!store.vgit_path().join(TXN_FILE).exists());
+    }
+
+    #[test]
+    fn recovers_merge_crash_after_txn_before_ref_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::init(directory.path()).unwrap();
+        let base = store
+            .commit_at("main", &crash_graph(), "base", Author::human("test"), 1)
+            .unwrap();
+        store.create_branch("feature", base).unwrap();
+        let feature = store
+            .commit_at(
+                "feature",
+                &crash_graph(),
+                "feature",
+                Author::human("test"),
+                2,
+            )
+            .unwrap();
+        let snapshot = store.write_snapshot(&crash_graph()).unwrap();
+        let commit = Commit {
+            snapshot,
+            tree: None,
+            parents: vec![base, feature],
+            author: Author::human("test"),
+            timestamp: 3,
+            message: "merge".to_owned(),
+        };
+        let after = store.write_commit(&commit).unwrap();
+        let entry = OplogEntry {
+            operation: OperationKind::Merge,
+            branch: "main".to_owned(),
+            before: Some(base),
+            after: Some(after),
+            timestamp: 3,
+            txn: Some(new_txn_id()),
+        };
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: "main".to_owned(),
+            before: Some(base),
+            after: Some(after),
+        });
+        journal.oplog_append = Some(entry.clone());
+        journal.files.insert(REDO_FILE.to_owned(), None);
+        store.write_txn_journal(&journal).unwrap();
+        drop(store);
+
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.branch_commit("main").unwrap(), Some(after));
+        assert!(
+            store
+                .oplog()
+                .unwrap()
+                .iter()
+                .any(|existing| existing.txn == entry.txn)
+        );
+    }
+
+    #[test]
+    fn recovers_undo_crash_after_txn_before_ref_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::init(directory.path()).unwrap();
+        let first = store
+            .commit_at("main", &crash_graph(), "first", Author::human("test"), 1)
+            .unwrap();
+        let second = store
+            .commit_at("main", &crash_graph(), "second", Author::human("test"), 2)
+            .unwrap();
+        let target = store.oplog().unwrap().last().cloned().unwrap();
+        let redo_json = serde_json::to_string_pretty(&vec![target.clone()]).unwrap();
+        let mut journal = TransactionJournal::new();
+        journal.branch = Some(BranchChange {
+            branch: "main".to_owned(),
+            before: Some(second),
+            after: Some(first),
+        });
+        journal.oplog_remove_last = Some(target);
+        journal.files.insert(REDO_FILE.to_owned(), Some(redo_json));
+        store.write_txn_journal(&journal).unwrap();
+        drop(store);
+
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.branch_commit("main").unwrap(), Some(first));
+        assert_eq!(store.oplog().unwrap().len(), 1);
+        assert_eq!(store.read_redo_stack().unwrap().len(), 1);
     }
 }

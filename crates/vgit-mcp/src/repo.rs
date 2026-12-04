@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use vgit_adapters::{JsonTokensAdapter, SvgAdapter};
 use vgit_core::{
     Author, BlobHash, Conflict, Manifest, NodeId, PropValue, RepoLock, ResolutionChoice,
-    SceneAdapter, SceneGraph, SnapshotHash, Store, merge,
+    SceneAdapter, SceneGraph, SnapshotHash, Store, diff, merge,
 };
 
 pub const CONFIG_FILE: &str = "config.json";
@@ -231,6 +231,13 @@ pub struct MergeComputation {
     pub conflicts: Vec<FileConflict>,
 }
 
+#[derive(Clone, Debug)]
+pub struct SwitchOutcome {
+    pub commit: BlobHash,
+    pub restored: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
+}
+
 pub struct Repo {
     pub root: PathBuf,
     pub store: Store,
@@ -290,6 +297,7 @@ impl Repo {
             config,
         };
         repo.normalize_config_paths()?;
+        repo.align_config_with_head()?;
         Ok(repo)
     }
 
@@ -338,13 +346,29 @@ impl Repo {
         };
         config.normalize();
         self.config = config;
-        self.normalize_config_paths()
+        self.normalize_config_paths()?;
+        self.align_config_with_head()
+    }
+
+    fn align_config_with_head(&mut self) -> Result<()> {
+        let Some(commit) = self.store.branch_commit(&self.config.head)? else {
+            return Ok(());
+        };
+        let manifest = self.manifest_at_commit(commit, None)?;
+        let formats = self.formats_for_manifest(&manifest)?;
+        if self.config.tracked_files != formats {
+            self.set_tracked_files(formats);
+        }
+        Ok(())
     }
 
     pub fn save_config(&self) -> Result<()> {
         let mut config = self.config.clone();
         config.sync_legacy();
-        write_json(&self.config_path(), &config)
+        let bytes = serde_json::to_vec_pretty(&config)?;
+        self.store
+            .write_control_file(CONFIG_FILE, Some(&bytes))
+            .map_err(Into::into)
     }
 
     pub fn tracked_files(&self) -> &BTreeMap<PathBuf, Format> {
@@ -400,6 +424,119 @@ impl Repo {
         )
     }
 
+    /// Switches branches and makes the working directory match the target
+    /// manifest exactly. Refuses to discard unsaved changes unless `force`.
+    pub fn switch_branch(&mut self, branch: &str, force: bool) -> Result<SwitchOutcome> {
+        let _lock = self.lock()?;
+        self.reload_config()?;
+        self.ensure_no_pending_merge()?;
+        let target_commit = self
+            .store
+            .branch_commit(branch)?
+            .ok_or_else(|| anyhow!("branch '{branch}' does not exist or has no commits"))?;
+        let target_manifest = self.manifest_at_commit(target_commit, None)?;
+        let target_graphs = self.graphs_at_commit(target_commit, None)?;
+        let current_commit = self.store.branch_commit(&self.config.head)?;
+        let current_manifest = match current_commit {
+            Some(commit) => self.manifest_at_commit(commit, None)?,
+            None => Manifest::new(BTreeMap::new()),
+        };
+
+        let dirty = self.dirty_working_files(&current_manifest.files, true)?;
+        let mut collisions = Vec::new();
+        for (path, graph) in &target_graphs {
+            if current_manifest.files.contains_key(path) {
+                continue;
+            }
+            let absolute = self.resolve_repo_path(path, false)?;
+            if !absolute.exists() {
+                continue;
+            }
+            let collision = match self.read_working_graph(path) {
+                Ok((_, working)) => !diff(&working, graph).is_empty(),
+                Err(_) => true,
+            };
+            if collision {
+                collisions.push(path.clone());
+            }
+        }
+        if !force && (!dirty.is_empty() || !collisions.is_empty()) {
+            let mut message = String::from("refusing to switch with unsaved working changes");
+            if !dirty.is_empty() {
+                message.push_str("\n  modified/missing tracked files: ");
+                message.push_str(&display_repo_paths(&dirty));
+            }
+            if !collisions.is_empty() {
+                message.push_str("\n  untracked files would be overwritten: ");
+                message.push_str(&display_repo_paths(&collisions));
+            }
+            message.push_str("\ncheckpoint the changes or force the switch");
+            bail!(message);
+        }
+
+        self.write_working_files(&target_graphs)?;
+        let target_paths: BTreeSet<PathBuf> = target_manifest.files.keys().cloned().collect();
+        let mut removed = Vec::new();
+        for path in current_manifest.files.keys() {
+            if target_paths.contains(path) {
+                continue;
+            }
+            if self.remove_working_file(path)? {
+                removed.push(path.clone());
+            }
+        }
+        let formats = self.formats_for_manifest(&target_manifest)?;
+        self.set_tracked_files(formats);
+        self.config.head = branch.to_owned();
+        self.save_config()?;
+        Ok(SwitchOutcome {
+            commit: target_commit,
+            restored: target_manifest.files.keys().cloned().collect(),
+            removed,
+        })
+    }
+
+    fn dirty_working_files(
+        &self,
+        manifest: &BTreeMap<PathBuf, SnapshotHash>,
+        missing_is_dirty: bool,
+    ) -> Result<Vec<PathBuf>> {
+        let mut dirty = Vec::new();
+        for (path, snapshot) in manifest {
+            let absolute = self.resolve_repo_path(path, false)?;
+            if !absolute.is_file() {
+                if missing_is_dirty {
+                    dirty.push(path.clone());
+                }
+                continue;
+            }
+            match self.read_working_graph(path) {
+                Ok((_, working)) => {
+                    let committed = self.store.read_snapshot(*snapshot)?;
+                    if !diff(&committed, &working).is_empty() {
+                        dirty.push(path.clone());
+                    }
+                }
+                Err(_) => dirty.push(path.clone()),
+            }
+        }
+        Ok(dirty)
+    }
+
+    fn remove_working_file(&self, path: &Path) -> Result<bool> {
+        let absolute = self.resolve_repo_path(path, false)?;
+        match fs::remove_file(&absolute) {
+            Ok(()) => {
+                prune_empty_parents(&self.root, &absolute);
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("could not remove {}", absolute.display()))
+            }
+        }
+    }
+
     pub fn load_merge_state(&self) -> Result<Option<MergeState>> {
         let path = self.merge_state_path();
         if !path.is_file() {
@@ -409,15 +546,16 @@ impl Repo {
     }
 
     pub fn save_merge_state(&self, state: &MergeState) -> Result<()> {
-        write_json(&self.merge_state_path(), state)
+        let bytes = serde_json::to_vec_pretty(state)?;
+        self.store
+            .write_control_file(MERGE_STATE_FILE, Some(&bytes))
+            .map_err(Into::into)
     }
 
     pub fn clear_merge_state(&self) -> Result<()> {
-        match fs::remove_file(self.merge_state_path()) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).context("could not remove merge state"),
-        }
+        self.store
+            .write_control_file(MERGE_STATE_FILE, None)
+            .map_err(Into::into)
     }
 
     pub fn ensure_no_pending_merge(&self) -> Result<()> {
@@ -577,6 +715,24 @@ impl Repo {
             graphs.insert(path, graph);
         }
         Ok(graphs)
+    }
+
+    pub fn formats_for_manifest(&self, manifest: &Manifest) -> Result<BTreeMap<PathBuf, Format>> {
+        let mut formats = BTreeMap::new();
+        for (path, snapshot) in &manifest.files {
+            let format = self
+                .format_for_path(path)
+                .or_else(|| Format::from_path(path))
+                .or_else(|| {
+                    self.store
+                        .read_snapshot(*snapshot)
+                        .ok()
+                        .map(|graph| Format::for_graph(&graph))
+                })
+                .ok_or_else(|| anyhow!("cannot determine format for {}", path.display()))?;
+            formats.insert(path.clone(), format);
+        }
+        Ok(formats)
     }
 
     pub fn manifest_for_graphs(&self, files: &BTreeMap<PathBuf, SceneGraph>) -> Result<Manifest> {
@@ -749,6 +905,27 @@ fn resolution_path(state: &MergeState, resolution: &StoredResolution) -> Option<
         .or_else(|| state.tracked_file.clone())
 }
 
+fn display_repo_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn prune_empty_parents(root: &Path, path: &Path) {
+    let mut current = path.parent();
+    while let Some(directory) = current {
+        if directory == root || !directory.starts_with(root) {
+            break;
+        }
+        match fs::remove_dir(directory) {
+            Ok(()) => current = directory.parent(),
+            Err(_) => break,
+        }
+    }
+}
+
 pub fn read_document(path: &Path) -> Result<(Format, SceneGraph, Vec<u8>)> {
     let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
     let format = Format::detect(path, &bytes)?;
@@ -911,11 +1088,6 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("could not parse {}", path.display()))
-}
-
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(value)?;
-    write_atomic(path, &bytes)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

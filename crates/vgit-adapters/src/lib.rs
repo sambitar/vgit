@@ -7,4 +7,4 @@ pub mod json_tokens;
 pub mod svg;
 
 pub use json_tokens::{JSON_ROOT_ID, JsonTokensAdapter, VALUE_PROP};
-pub use svg::{SvgAdapter, TEXT_PROP};
+pub use svg::{SvgAdapter, TEXT_NODE_KIND, TEXT_PROP};

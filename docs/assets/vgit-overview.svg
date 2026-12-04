@@ -1,54 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="320" viewBox="0 0 960 320" fill="none">
-  <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="960" y2="320" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0B1020"/>
-      <stop offset="100%" stop-color="#111827"/>
-    </linearGradient>
-    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#818CF8"/>
-    </linearGradient>
-  </defs>
-
-  <rect width="960" height="320" rx="16" fill="url(#bgGrad)"/>
-  <rect x="0.5" y="0.5" width="959" height="319" rx="15.5" stroke="#1E293B"/>
-
-  <!-- Header -->
-  <text x="32" y="38" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="16" font-weight="700">Semantic 3-Way Merge by (NodeId, Property)</text>
-  <text x="32" y="58" fill="#94A3B8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">Edits to different properties on the same visual file auto-merge with zero conflict markers.</text>
-
-  <!-- Card 1: Branch A (Human) -->
-  <rect x="32" y="84" width="248" height="204" rx="12" fill="#0F172A" stroke="#334155"/>
-  <rect x="48" y="100" width="112" height="22" rx="11" fill="#1E293B"/>
-  <text x="60" y="115" fill="#38BDF8" font-family="ui-monospace, monospace" font-size="11" font-weight="600">main (Human)</text>
-  <rect x="86" y="142" width="140" height="84" rx="14" fill="#1E293B" stroke="#E2E8F0" stroke-width="5"/>
-  <circle cx="156" cy="184" r="24" fill="#3B82F6"/>
-  <text x="48" y="250" fill="#CBD5E1" font-family="ui-monospace, monospace" font-size="11">card.stroke-width = 5</text>
-  <text x="48" y="268" fill="#64748B" font-family="ui-monospace, monospace" font-size="10">badge.fill = #3B82F6</text>
-
-  <!-- Plus sign -->
-  <circle cx="312" cy="186" r="16" fill="#1E293B" stroke="#334155"/>
-  <path d="M306 186H318M312 180V192" stroke="#94A3B8" stroke-width="2" stroke-linecap="round"/>
-
-  <!-- Card 2: Branch B (AI Agent) -->
-  <rect x="344" y="84" width="248" height="204" rx="12" fill="#0F172A" stroke="#334155"/>
-  <rect x="360" y="100" width="126" height="22" rx="11" fill="#1E293B"/>
-  <text x="372" y="115" fill="#A78BFA" font-family="ui-monospace, monospace" font-size="11" font-weight="600">ai/v2 (Agent)</text>
-  <rect x="398" y="142" width="140" height="84" rx="14" fill="#1E293B" stroke="#475569" stroke-width="2"/>
-  <circle cx="468" cy="184" r="24" fill="#10B981"/>
-  <text x="360" y="250" fill="#CBD5E1" font-family="ui-monospace, monospace" font-size="11">badge.fill = #10B981</text>
-  <text x="360" y="268" fill="#64748B" font-family="ui-monospace, monospace" font-size="10">card.stroke-width = 2</text>
-
-  <!-- Arrow -->
-  <path d="M606 186H650M642 178L650 186L642 194" stroke="url(#accentGrad)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="605" y="170" fill="#38BDF8" font-family="ui-monospace, monospace" font-size="10" font-weight="600">vgit merge</text>
-
-  <!-- Card 3: Merged Result -->
-  <rect x="664" y="84" width="264" height="204" rx="12" fill="#0F172A" stroke="#10B981" stroke-width="1.5"/>
-  <rect x="680" y="100" width="144" height="22" rx="11" fill="#064E3B"/>
-  <text x="692" y="115" fill="#34D399" font-family="ui-monospace, monospace" font-size="11" font-weight="600">Merged Cleanly ✓</text>
-  <rect x="726" y="142" width="140" height="84" rx="14" fill="#1E293B" stroke="#E2E8F0" stroke-width="5"/>
-  <circle cx="796" cy="184" r="24" fill="#10B981"/>
-  <text x="680" y="250" fill="#34D399" font-family="ui-monospace, monospace" font-size="11">card.stroke-width = 5</text>
-  <text x="680" y="268" fill="#34D399" font-family="ui-monospace, monospace" font-size="11">badge.fill = #10B981</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="336" viewBox="0 0 960 336">
+<defs><linearGradient id="grad0" gradientUnits="userSpaceOnUse" x1="804" y1="-156" x2="156" y2="492"><stop offset="0" stop-color="#0b1020ff" stop-opacity="1" /><stop offset="1" stop-color="#111827ff" stop-opacity="1" /></linearGradient></defs>
+<rect x="0" y="0" width="960" height="336" rx="8" fill="url(#grad0)" stroke="#1e293bff" stroke-width="1"/>
+<rect x="32" y="16" width="560" height="32" rx="0" fill="none"/><text x="32" y="34.7" font-family="Helvetica, Arial, sans-serif" font-size="18" font-weight="700" font-style="normal" fill="#f8fafcff" text-anchor="start"><tspan x="32" y="34.7">Semantic 3-Way Merge by (NodeId, Property)</tspan></text>
+<rect x="32" y="48" width="736" height="24" rx="0" fill="none"/><text x="32" y="61.800003" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="400" font-style="normal" fill="#94a3b8ff" text-anchor="start"><tspan x="32" y="61.800003">Independent edits to the same visual file auto-merge cleanly — zero conflict markers.</tspan></text>
+<rect x="32" y="88" width="256" height="216" rx="8" fill="#0f172aff" stroke="#334155ff" stroke-width="1"/>
+<rect x="48" y="104" width="120" height="24" rx="12" fill="#1e293bff"/><text x="108" y="117.5" font-family="Menlo" font-size="10" font-weight="700" font-style="normal" fill="#38bdf8ff" text-anchor="middle"><tspan x="108" y="117.5">main · Human</tspan></text>
+<rect x="88" y="144" width="144" height="88" rx="8" fill="#1e293bff" stroke="#e2e8f0ff" stroke-width="2"/>
+<rect x="136" y="160" width="48" height="48" rx="24" fill="#3b82f6ff"/>
+<rect x="48" y="248" width="224" height="24" rx="0" fill="none"/><text x="48" y="261.5" font-family="Menlo" font-size="10" font-weight="500" font-style="normal" fill="#e2e8f0ff" text-anchor="start"><tspan x="48" y="261.5">card.border_width = 2</tspan></text>
+<rect x="48" y="272" width="224" height="24" rx="0" fill="none"/><text x="48" y="285.5" font-family="Menlo" font-size="10" font-weight="400" font-style="normal" fill="#64748bff" text-anchor="start"><tspan x="48" y="285.5">badge.fill = #3B82F6</tspan></text>
+<rect x="304" y="176" width="32" height="32" rx="16" fill="#1e293bff" stroke="#334155ff" stroke-width="1"/><text x="320" y="194.09999" font-family="Menlo" font-size="14" font-weight="700" font-style="normal" fill="#94a3b8ff" text-anchor="middle"><tspan x="320" y="194.09999">+</tspan></text>
+<rect x="352" y="88" width="256" height="216" rx="8" fill="#0f172aff" stroke="#334155ff" stroke-width="1"/>
+<rect x="368" y="104" width="128" height="24" rx="12" fill="#1e293bff"/><text x="432" y="117.5" font-family="Menlo" font-size="10" font-weight="700" font-style="normal" fill="#a78bfaff" text-anchor="middle"><tspan x="432" y="117.5">ai/v2 · Agent</tspan></text>
+<rect x="408" y="144" width="144" height="88" rx="8" fill="#1e293bff" stroke="#475569ff" stroke-width="1"/>
+<rect x="456" y="160" width="48" height="48" rx="24" fill="#10b981ff"/>
+<rect x="368" y="248" width="224" height="24" rx="0" fill="none"/><text x="368" y="261.5" font-family="Menlo" font-size="10" font-weight="500" font-style="normal" fill="#e2e8f0ff" text-anchor="start"><tspan x="368" y="261.5">badge.fill = #10B981</tspan></text>
+<rect x="368" y="272" width="224" height="24" rx="0" fill="none"/><text x="368" y="285.5" font-family="Menlo" font-size="10" font-weight="400" font-style="normal" fill="#64748bff" text-anchor="start"><tspan x="368" y="285.5">card.border_width = 1</tspan></text>
+<rect x="624" y="176" width="32" height="32" rx="16" fill="#1e293bff" stroke="#38bdf8ff" stroke-width="1"/><text x="640" y="193.8" font-family="Menlo" font-size="12" font-weight="700" font-style="normal" fill="#38bdf8ff" text-anchor="middle"><tspan x="640" y="193.8">-&gt;</tspan></text>
+<rect x="672" y="88" width="256" height="216" rx="8" fill="#0f172aff" stroke="#10b981ff" stroke-width="2"/>
+<rect x="688" y="104" width="144" height="24" rx="12" fill="#064e3bff"/><text x="760" y="117.5" font-family="Menlo" font-size="10" font-weight="700" font-style="normal" fill="#34d399ff" text-anchor="middle"><tspan x="760" y="117.5">Merged Cleanly</tspan></text>
+<rect x="728" y="144" width="144" height="88" rx="8" fill="#1e293bff" stroke="#e2e8f0ff" stroke-width="2"/>
+<rect x="776" y="160" width="48" height="48" rx="24" fill="#10b981ff"/>
+<rect x="688" y="248" width="224" height="24" rx="0" fill="none"/><text x="688" y="261.5" font-family="Menlo" font-size="10" font-weight="500" font-style="normal" fill="#34d399ff" text-anchor="start"><tspan x="688" y="261.5">card.border_width = 2</tspan></text>
+<rect x="688" y="272" width="224" height="24" rx="0" fill="none"/><text x="688" y="285.5" font-family="Menlo" font-size="10" font-weight="500" font-style="normal" fill="#34d399ff" text-anchor="start"><tspan x="688" y="285.5">badge.fill = #10B981</tspan></text>
+<rect x="736" y="24" width="192" height="24" rx="12" fill="#111827ff" stroke="#1e293bff" stroke-width="1"/><text x="832" y="37.5" font-family="Menlo" font-size="10" font-weight="500" font-style="normal" fill="#64748bff" text-anchor="middle"><tspan x="832" y="37.5">Designed with amgif</tspan></text>
 </svg>

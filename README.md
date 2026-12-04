@@ -38,7 +38,8 @@ Traditional version control compares files **line by line**. That works great fo
 | **3-way merge** | Adjacent lines collide | **Auto-merges** disjoint nodes *and* different properties on the same node |
 | **Merge conflicts** | `<<<<<<< HEAD` corrupts SVG/JSON | **Non-blocking `Conflict` records** — working files stay valid and resolvable via `vgit resolve` |
 | **Visual review** | Raw XML / JSON text | **Offline single-file HTML diff** (Side-by-Side, Swipe Slider, Onion-Skin + color swatches) |
-| **Multi-agent safety** | Concurrent writes race or clobber | **Advisory repo lock + `expected_head` CAS** + atomic writes + global `oplog` (`vgit undo`) |
+| **Multi-agent safety** | Concurrent writes race or clobber | **Advisory repo lock + `expected_head` CAS** + atomic writes + global `oplog` (`vgit undo` / `vgit redo`) |
+| **Crash safety** | Partial ref/oplog updates | **Write-ahead `.vgit/txn.json`**, idempotent replay, fsync + atomic rename |
 | **AI agent tooling** | No node-level semantics | **Sandboxed stdio MCP (`vgit mcp`)** with `Agent` vs `Human` history & `vgit_cherry_pick_node` |
 
 ---
@@ -53,11 +54,13 @@ Traditional version control compares files **line by line**. That works great fo
 
 ## Key Features
 
-- **Multi-File Repositories & Git Compatibility** — Track entire design folders (`hero.svg`, `icons.svg`, `tokens.json`) with `vgit checkpoint --all`, or wire `vgit` into any existing Git repo via `vgit install-git-driver` and `vgit clone`.
-- **Unified Conflict Resolution** — Whether a conflict comes from `vgit merge` or `git merge` (via `vgit git-merge-driver`), `vgit status` and `vgit resolve` share the exact same structured resolution flow.
-- **Fingerprint Identity Reconciliation** — Even when SVGs omit `id="..."` attributes, `vgit` matches moved or shifted elements by tag, geometry/path, and neighbor context before diffing and merging.
+- **Multi-File Repositories & Git Compatibility** — Track entire design folders (`hero.svg`, `icons.svg`, `tokens.json`) with `vgit checkpoint --all`, then add, modify, `vgit rm`, `vgit mv`, or `vgit untrack` individual files. Branch switching restores the target manifest, removes files not present there, and refuses to discard unsaved tracked edits unless `--force`.
+- **Unified Conflict Resolution** — Whether a conflict comes from `vgit merge` or `git merge` (via `vgit git-merge-driver`), `vgit status` and `vgit resolve` share the exact same path-keyed structured resolution flow.
+- **Fingerprint Identity Reconciliation** — Even when SVGs omit `id="..."` attributes, `vgit` matches moved or shifted elements by tag, geometry/path, and neighbor context before diffing and merging. Ambiguous repeated elements require unique context or remain unmatched instead of silently swapping identity.
+- **Ordered SVG Mixed Content** — Text runs around child elements (`<text>Hello <tspan>world</tspan>!</text>`) are represented as ordered synthetic text nodes, so serialization never reorders text around tags.
 - **Interactive Offline Visual Diffs (`vgit-html`)** — Zero-CDN single-file HTML report with **Side-by-Side**, **Swipe Slider**, and **Onion-Skin** modes, searchable/filterable change panels, inline color swatches, click-to-highlight IDs, XSS SVG sanitization, and structured token diff tables.
 - **Concurrency-Safe BLAKE3 Store & `oplog`** — Content-addressed snapshots and blobs deduplicate assets across branches, guarded by `.vgit/lock`, atomic writes, and `expected_head` CAS.
+- **Write-Ahead Crash Recovery & Persistent Redo** — Ref/oplog/config/merge-state mutations journal their intent to `.vgit/txn.json` before changing state. `Store::open` and every mutation replay or complete unfinished transactions idempotently. `vgit undo` pushes entries to `.vgit/redo.json`, so `vgit redo` survives process restarts.
 
 ---
 
@@ -175,6 +178,17 @@ vgit merge ai/dark-refresh
 vgit status
 vgit log
 vgit undo
+vgit redo
+```
+
+File lifecycle is explicit:
+
+```sh
+vgit rm old-icon.svg -m "remove obsolete icon"     # delete + untrack
+vgit mv icons.svg icons-v2.svg -m "rename icon set" # rename manifest path
+vgit untrack notes.svg -m "stop tracking notes"     # leave file on disk
+vgit switch ai/dark-refresh                          # refuses unsaved tracked edits
+vgit switch ai/dark-refresh --force                  # discard and switch
 ```
 
 When a conflict occurs, `vgit` keeps every file valid and lets you resolve conflicts by index:
@@ -211,13 +225,13 @@ vgit resolve 0 --theirs
 | `vgit_status` | Active branch, tracked files, head commit, and unresolved conflicts |
 | `vgit_log` | Commit history tagged with `Human` or `Agent` author |
 | `vgit_branch` | List or create exploration branches (e.g. `ai/hero-v2`) |
-| `vgit_switch` | Switch branches and restore tracked working files |
+| `vgit_switch` | Switch branches, clean up differing file sets, guard unsaved changes (`force` optional) |
 | `vgit_checkpoint` | Snapshot one or more tracked files (`Agent` authored) |
 | `vgit_diff` | Emit semantic `SceneDiff` JSON + optional offline HTML report |
 | `vgit_merge` | Semantic 3-way merge returning clean commit or indexed conflicts |
 | `vgit_cherry_pick_node` | Selectively apply one `NodeId` (or subtree) from another branch |
 | `vgit_resolve_conflict` | Resolve an indexed conflict (`ours`, `theirs`, or custom value) |
-| `vgit_undo` | Revert the latest operation via the `oplog` |
+| `vgit_undo` | Revert the latest operation via the `oplog` (redo state is persisted) |
 
 ---
 
@@ -256,8 +270,8 @@ Implement `SceneAdapter` to plug in any custom format, and call `vgit_html::rend
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`vgit-core`](crates/vgit-core) | `SceneGraph` IR, `SceneAdapter` trait, semantic diff/merge, fingerprint reconciliation, BLAKE3 store with lock/CAS, `oplog` |
-| [`vgit-adapters`](crates/vgit-adapters) | SVG adapter (with ID-less fingerprint matching) and JSON / W3C Design Tokens adapter |
+| [`vgit-core`](crates/vgit-core) | `SceneGraph` IR, semantic diff/merge, ambiguity-safe fingerprint reconciliation, BLAKE3 store, WAL transactions, lock/CAS, persistent undo/redo |
+| [`vgit-adapters`](crates/vgit-adapters) | SVG adapter (ID-less fingerprints, ordered mixed content) and JSON / W3C Design Tokens adapter |
 | [`vgit-html`](crates/vgit-html) | Self-contained, XSS-sanitized interactive visual diff HTML renderer |
 | [`vgit-cli`](crates/vgit-cli) | `vgit` binary, multi-file VCS commands, Git diff/merge bridge, MCP launcher |
 | [`vgit-mcp`](crates/vgit-mcp) | Sandboxed stdio MCP server for AI agents |
@@ -270,7 +284,22 @@ Implement `SceneAdapter` to plug in any custom format, and call `vgit_html::rend
 cargo test --workspace
 ```
 
-All **104 workspace tests** cover graph invariants, deterministic canonicalization, typed diffs, 3-way merges and fuzzing, non-blocking conflicts, BLAKE3 dedupe, concurrent checkpoint CAS/locking, ID-less SVG fingerprint reconciliation, multi-file manifests, offline HTML rendering & sanitization, Git merge-driver integration, and MCP JSON-RPC security.
+All workspace tests cover graph invariants, deterministic canonicalization, typed diffs, 3-way merges and fuzzing, non-blocking conflicts, BLAKE3 dedupe, concurrent checkpoint CAS/locking, ID-less SVG fingerprint reconciliation, ordered mixed content, multi-file manifests and lifecycle commands, WAL crash recovery at every phase, persistent undo/redo, offline HTML rendering & sanitization, native and Git merge-driver conflicts, and MCP JSON-RPC security.
+
+### v1.0 release gate
+
+| Required behavior | Automated coverage |
+| :--- | :--- |
+| Crash recovery mid-commit/merge | Transaction journal tests for after-journal, after-ref, and after-oplog phases |
+| Concurrent checkpoints without lost history | Store-level and simultaneous CLI checkpoint tests |
+| Deletion, rename, untracking | `vgit rm`, `vgit mv`, `vgit untrack` integration tests |
+| Branch switching with differing file sets | Exact working-directory + manifest tests, including empty manifests |
+| SVG mixed-content round-trip | `<text>` + `<tspan>` ordered-run round-trip tests |
+| ID-less insertion/deletion/reordering | Typed semantic diff and merge identity tests |
+| Ambiguous identical elements | Disjoint-edit preservation and deterministic insertion/deletion/reorder tests |
+| Native + Git conflict resolution | Standalone merge/resolve and `.git/vgit` merge-driver state tests |
+| Undo/redo across reopen/restart | Core reopen tests and separate CLI process tests |
+| Documented CLI & MCP workflows | Lifecycle, diff, merge, Git bridge, HTML, and stdio MCP integration suites |
 
 ---
 

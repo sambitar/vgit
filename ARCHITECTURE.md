@@ -1,4 +1,4 @@
-# vgit architecture (Milestone 4)
+# vgit architecture (Milestone 5 / v1.0 release gate)
 
 ## 1. SceneGraph: the universal IR
 
@@ -69,6 +69,10 @@ Adapters own format-specific identity and typing. The core never sees source tex
   geometry/path attributes, ancestor context, and sibling context. Existing nodes are re-keyed to
   their base IDs and inserted nodes receive collision-free derived IDs. Fills, strokes, classes,
   text, and other presentation data are excluded from fingerprints so recolors preserve identity.
+- Mixed content is preserved as an ordered sequence: when an element has both significant direct
+  text and element children, each text run becomes a synthetic `#text` scene node interleaved in
+  the parent `children` vector. The serializer emits text nodes in place instead of hoisting text
+  before child elements. Simple text-only elements retain the legacy `#text` property.
 - Serialization is canonical, escaped, deterministic, and emits a valid SVG document plus an
   optional SVG preview.
 
@@ -113,9 +117,12 @@ first reconciled against the base graph, so an inserted ID-less sibling appears 
    - both changed it differently → keep **ours** in the graph and record a conflict.
    Assets and node kind use the same three-way rule.
 
-Inputs are first reconciled by structural fingerprint for ID-less SVG nodes, then merged. The
-returned graph is always validated and valid. It never contains conflict markers. Every conflict is
-a serializable record:
+Inputs are first reconciled by structural fingerprint for ID-less SVG nodes, then merged. A
+fingerprint group is matched only when it is unambiguous: unique candidates, or equal-sized groups
+with unique neighbor-context scores. Ambiguous cardinality changes and context ties are left
+unmatched so they become additions/removals rather than silently swapping identity. The returned
+graph is always validated and valid. It never contains conflict markers. Every conflict is a
+serializable record:
 
 ```rust
 pub struct Conflict {
@@ -142,6 +149,8 @@ handed to an agent before every conflict is settled.
   refs/heads/<name>    branch tip commit hash
   oplog.jsonl          one JSON record per reversible ref operation
   lock                 advisory repository mutation lock
+  txn.json             write-ahead transaction journal (present only mid-transaction)
+  redo.json            persistent undo/redo stack
 ```
 
 - `put_blob` hash-deduplicates arbitrary bytes; reads verify the digest.
@@ -157,20 +166,32 @@ handed to an agent before every conflict is settled.
 - The oplog records `commit`, `branch_create`, `branch_delete`, and `merge` operations with the
   affected branch, its before/after commit, and a timestamp.
 
-### Concurrency and durability
+### Concurrency, transactions, and durability
 
 - `Store::lock()` opens `.vgit/lock` and holds an OS advisory exclusive lock. In-process
   acquisitions are serialized and re-entrant per thread, so a CLI/MCP operation can hold the
   repository lock while nested store calls run.
 - Every branch advancement uses expected-head compare-and-swap. If the ref changed unexpectedly,
   the operation fails with `ConcurrentModification` instead of silently losing an update.
+- Ref/oplog/config/merge-state/redo mutations are write-ahead journaled. `execute_transaction`
+  atomically writes `.vgit/txn.json` (temp file + fsync + rename), applies the ref change, oplog
+  append/removal, and control-file writes, then removes the journal.
+- `Store::open()` and every outer lock acquisition recover an unfinished journal. Recovery is
+  idempotent: refs accept either the before or after value; oplog appends are matched by transaction
+  ID; oplog truncation is a no-op when already applied; file writes/removals are replay-safe.
+  Partial trailing oplog lines are repaired.
+- Config and merge-state writes go through `Store::write_control_file`, so a crash before/after
+  either file is recovered. On open, tracked-file config is also self-healed from the current HEAD
+  manifest, covering a crash between a store transaction and a subsequent config write.
 - Refs, config, merge state, and working files are written via unique temp file + atomic rename.
   Oplog appends happen only while holding the repository lock and are synced before release.
-- `undo_last()` restores the affected branch to its prior ref (or deletes it if it did not exist)
-  using the same CAS check, then removes the oplog entry. Immutable blobs and commits remain, so
-  undo is safe and repeatable.
-- A multi-threaded test starts two simultaneous checkpoints and verifies both commits remain in the
-  final branch history.
+- `undo_last()` restores the affected branch, truncates the oplog entry, and persists the entry to
+  `redo.json` in one transaction. `redo_last()` reverses that transaction. Both survive process
+  restarts; a new mutation clears the redo stack in its journal.
+- Crash-simulation tests exercise commit at after-journal / after-ref / after-oplog phases, merge
+  before and after ref updates, undo before and after ref updates, and file-only control writes.
+- A multi-threaded test and a simultaneous CLI-process test verify concurrent checkpoints do not
+  lose branch history or tracked-file config.
 
 ## 6. HTML renderer (`vgit-html`)
 
@@ -215,9 +236,15 @@ Commands map directly onto core operations:
 
 - `checkpoint <file...>` parses selected files, updates their snapshots in the prior manifest, and
   commits the manifest. `--all` discovers supported SVG and token files. Other manifest entries are
-  preserved.
-- `switch` loads every file in the target manifest, atomically rewrites the working files, and
-  updates the active tracked-file map.
+  preserved. Modifying or adding a file is a checkpoint.
+- `rm <file...>` commits manifest deletion and removes the working files; it refuses uncheckpointed
+  modifications unless `--force`. `untrack <file...>` commits the same manifest deletion but leaves
+  files on disk. `mv <from> <to>` moves a working file and its manifest entry without changing the
+  snapshot.
+- `switch` uses the shared repo switch implementation: it guards modified/missing tracked files and
+  untracked target collisions, writes the target manifest, removes tracked files absent from the
+  target (pruning empty directories), and updates the tracked-file map. `--force` bypasses the
+  guard. Empty target manifests are supported.
 - `merge` finds a common commit ancestor, loads all three manifests, and merges the union of file
   paths. Present/present files use semantic node merge; add/add and modify/delete cases become
   path-keyed file conflicts. A clean result creates a manifest merge commit; otherwise it writes
@@ -226,6 +253,7 @@ Commands map directly onto core operations:
   applies the new `ours`/`theirs` choice for a node or file conflict, rewrites all resulting files,
   and commits automatically when the last conflict is settled.
 - `undo` delegates to the core oplog and restores all working files from the restored manifest.
+  `redo` re-applies the most recently undone operation after reopen/restart.
 - File-vs-file `diff` retains its direct `SceneDiff` output; directory diffs match relative paths
   and emit per-file JSON plus an HTML index and reports.
 - `mcp` launches the stdio MCP server with `--repo` selecting the sandbox root.
@@ -296,6 +324,8 @@ names and node IDs never become filesystem paths.
 - `vgit_diff` resolves branches, `HEAD`, full commit IDs, and unambiguous short hashes. It compares
   every manifest path or one requested path, returns per-file `SceneDiff` data, and writes either a
   single report or an indexed report directory for multi-file diffs.
+- `vgit_switch` uses the shared switch semantics, including file-set cleanup and an optional
+  `force` flag for unsaved changes.
 - `vgit_merge` uses the same manifest merge base and replayable merge-state format as the CLI. A
   clean result creates a merge commit; conflicts leave valid provisional files and path-keyed
   indexed conflict records.
@@ -314,7 +344,8 @@ manifest path are passed through the sandbox resolver before reads or writes.
 
 ## 10. Boundaries
 
-Milestone 4 has no network listener and no UI. `vgit-html` is a pure renderer, the CLI owns Git
-process and conflict-state interactions, and the MCP server owns JSON-RPC and its filesystem
-sandbox. Semantic rules, manifests, locking, and reconciliation remain in `vgit-core`; format
-identity remains in `vgit-adapters`.
+Milestone 5 is the v1.0 reliability gate. vgit has no network listener and no UI. `vgit-html` is a
+pure renderer, the CLI owns Git process and conflict-state interactions, and the MCP server owns
+JSON-RPC and its filesystem sandbox. Semantic rules, manifests, transactions, locking, undo/redo,
+and reconciliation remain in `vgit-core`; format identity and mixed-content preservation remain in
+`vgit-adapters`.

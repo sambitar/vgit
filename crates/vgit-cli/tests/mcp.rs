@@ -508,3 +508,31 @@ fn multi_file_mcp_checkpoint_diff_merge_and_resolution() {
     assert!(fs::read_to_string(&tokens).unwrap().contains("#111111"));
     assert_eq!(client.tool("vgit_status", json!({}))["conflict_count"], 0);
 }
+
+#[test]
+fn mcp_switch_guards_unsaved_changes_and_supports_force() {
+    let (directory, scene) = initialized_repo();
+    let root = directory.path();
+    let tokens = root.join("tokens.tokens.json");
+    write_token(&tokens, "#000000");
+    let mut client = McpClient::start(root);
+
+    client.tool(
+        "vgit_checkpoint",
+        json!({"message": "base", "file": "scene.svg"}),
+    );
+    client.tool(
+        "vgit_checkpoint",
+        json!({"message": "base tokens", "file": "tokens.tokens.json"}),
+    );
+    client.tool("vgit_branch", json!({"name": "feature"}));
+
+    write_scene(&scene, "#ff0000", "#ffffff", "#888888");
+    let error = client.tool_error("vgit_switch", json!({"branch": "feature"}));
+    assert!(error.contains("unsaved working changes"));
+    assert!(fs::read_to_string(&scene).unwrap().contains("#ff0000"));
+
+    client.tool("vgit_switch", json!({"branch": "feature", "force": true}));
+    assert!(fs::read_to_string(&scene).unwrap().contains("#000000"));
+    assert_eq!(client.tool("vgit_status", json!({}))["conflict_count"], 0);
+}

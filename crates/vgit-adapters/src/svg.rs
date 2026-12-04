@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use roxmltree::{Document, NodeType};
 use vgit_core::{Error, NodeId, PropValue, Result, SceneAdapter, SceneGraph, SceneNode};
 
-/// Reserved property key used for the direct text content of an element.
+/// Reserved property key used for direct text content / synthetic text runs.
 pub const TEXT_PROP: &str = "#text";
+/// Synthetic node kind used to preserve ordered SVG mixed content.
+pub const TEXT_NODE_KIND: &str = "#text";
 
 /// SVG adapter: attributes become properties, elements become nodes.
 ///
@@ -123,23 +125,7 @@ fn parse_element(
         (None, None) => "svg".to_owned(),
         (None, Some(parent)) => format!("{parent}/{tag}:{element_index}"),
     };
-    let node_id = if explicit_id.is_some() {
-        NodeId::from(base)
-    } else {
-        let mut candidate = base.clone();
-        let mut suffix = 1;
-        while used_ids.contains(&candidate) || explicit_ids.contains(&candidate) {
-            candidate = format!("{base}~{suffix}");
-            suffix += 1;
-        }
-        NodeId::from(candidate)
-    };
-    if !used_ids.insert(node_id.as_str().to_owned()) {
-        return Err(Error::Parse(format!(
-            "duplicate SVG node ID {:?}",
-            node_id.as_str()
-        )));
-    }
+    let node_id = allocate_node_id(explicit_id, base, explicit_ids, used_ids)?;
 
     let mut props = BTreeMap::new();
     let mut namespace_scope = inherited_namespaces.clone();
@@ -180,31 +166,57 @@ fn parse_element(
         props.insert(key, value);
     }
 
-    let text: String = xml
+    let direct_text: String = xml
         .children()
         .filter(|child| child.node_type() == NodeType::Text)
         .filter_map(|child| child.text())
         .collect();
-    if !text.trim().is_empty() {
-        props.insert(TEXT_PROP.to_owned(), PropValue::String(text));
+    let has_text = !direct_text.trim().is_empty();
+    let has_element_children = xml.children().any(|child| child.is_element());
+    if has_text && !has_element_children {
+        props.insert(TEXT_PROP.to_owned(), PropValue::String(direct_text));
     }
 
     let mut children = Vec::new();
-    for (index, child) in xml
-        .children()
-        .filter(|child| child.is_element())
-        .enumerate()
-    {
-        let child_id = parse_element(
-            child,
-            Some(&node_id),
-            index,
-            explicit_ids,
-            used_ids,
-            nodes,
-            &namespace_scope,
-        )?;
-        children.push(child_id);
+    let mut element_index = 0usize;
+    for (content_index, child) in xml.children().enumerate() {
+        if child.is_element() {
+            let child_id = parse_element(
+                child,
+                Some(&node_id),
+                element_index,
+                explicit_ids,
+                used_ids,
+                nodes,
+                &namespace_scope,
+            )?;
+            children.push(child_id);
+            element_index += 1;
+        } else if has_text && has_element_children && child.node_type() == NodeType::Text {
+            let Some(run) = child.text() else {
+                continue;
+            };
+            if run.is_empty() {
+                continue;
+            }
+            let base = format!("{node_id}/#text:{content_index}");
+            let text_id = allocate_node_id(None, base, explicit_ids, used_ids)?;
+            nodes.insert(
+                text_id.clone(),
+                SceneNode {
+                    id: text_id.clone(),
+                    kind: TEXT_NODE_KIND.to_owned(),
+                    parent: Some(node_id.clone()),
+                    children: Vec::new(),
+                    props: BTreeMap::from([(
+                        TEXT_PROP.to_owned(),
+                        PropValue::String(run.to_owned()),
+                    )]),
+                    assets: Vec::new(),
+                },
+            );
+            children.push(text_id);
+        }
     }
 
     nodes.insert(
@@ -219,6 +231,29 @@ fn parse_element(
         },
     );
     Ok(node_id)
+}
+
+fn allocate_node_id(
+    explicit_id: Option<&str>,
+    base: String,
+    explicit_ids: &BTreeSet<String>,
+    used_ids: &mut BTreeSet<String>,
+) -> Result<NodeId> {
+    let candidate = if explicit_id.is_some() {
+        base
+    } else {
+        let mut candidate = base.clone();
+        let mut suffix = 1;
+        while used_ids.contains(&candidate) || explicit_ids.contains(&candidate) {
+            candidate = format!("{base}~{suffix}");
+            suffix += 1;
+        }
+        candidate
+    };
+    if !used_ids.insert(candidate.clone()) {
+        return Err(Error::Parse(format!("duplicate SVG node ID {candidate:?}")));
+    }
+    Ok(NodeId::from(candidate))
 }
 
 fn parse_attribute_value(key: &str, value: &str) -> PropValue {
@@ -290,6 +325,12 @@ fn write_element(
     needs_xlink: bool,
     output: &mut String,
 ) -> Result<()> {
+    if node.kind == TEXT_NODE_KIND {
+        if let Some(text) = node.props.get(TEXT_PROP).and_then(PropValue::as_str) {
+            escape_text(text, output);
+        }
+        return Ok(());
+    }
     if !is_xml_name(&node.kind) {
         return Err(Error::Serialize(format!(
             "invalid SVG element name {:?}",
