@@ -916,6 +916,7 @@ impl Store {
             self.control_file_path(relative)?;
         }
         self.write_txn_journal(&journal)?;
+        crate::failpoint("store:txn-written");
         self.apply_transaction(&journal)?;
         self.remove_txn_journal()
     }
@@ -1089,7 +1090,7 @@ impl Store {
     fn remove_txn_journal(&self) -> Result<()> {
         match fs::remove_file(&self.txn_path) {
             Ok(()) => {
-                sync_parent(&self.txn_path);
+                sync_parent(&self.txn_path)?;
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1274,7 +1275,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&temp);
         return Err(Error::io(path, error));
     }
-    sync_parent(path);
+    sync_parent(path)?;
     Ok(())
 }
 
@@ -1287,12 +1288,38 @@ fn new_txn_id() -> String {
     format!("{}-{nanos}-{counter}", std::process::id())
 }
 
-fn sync_parent(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Ok(directory) = File::open(parent) {
-            let _ = directory.sync_all();
+fn sync_parent(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let directory = match File::open(parent) {
+        Ok(directory) => directory,
+        Err(error) if is_benign_directory_sync_error(&error) => return Ok(()),
+        Err(error) => return Err(Error::io(parent, error)),
+    };
+    match directory.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if is_benign_directory_sync_error(&error) => Ok(()),
+        Err(error) => Err(Error::io(parent, error)),
+    }
+}
+
+fn is_benign_directory_sync_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if matches!(error.kind(), std::io::ErrorKind::PermissionDenied)
+            || matches!(error.raw_os_error(), Some(1 | 5 | 6 | 87))
+        {
+            return true;
         }
     }
+    false
 }
 
 fn now_unix() -> i64 {
@@ -1314,6 +1341,15 @@ mod tests {
             .add_child(&NodeId::from("root"), SceneNode::new("shape", "rect"))
             .unwrap();
         graph
+    }
+
+    #[test]
+    fn sync_parent_propagates_real_io_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        sync_parent(&file).unwrap();
+        assert!(sync_parent(Path::new("/definitely/missing/vgit/file")).is_err());
     }
 
     #[test]

@@ -58,6 +58,7 @@ impl SceneAdapter for SvgAdapter {
             &mut used,
             &mut nodes,
             &BTreeMap::new(),
+            false,
         )?;
 
         SceneGraph::from_nodes(root_id, nodes.values().cloned()).map_err(|error| match error {
@@ -117,6 +118,7 @@ fn parse_element(
     used_ids: &mut BTreeSet<String>,
     nodes: &mut BTreeMap<NodeId, SceneNode>,
     inherited_namespaces: &BTreeMap<String, String>,
+    inherited_preserve_space: bool,
 ) -> Result<NodeId> {
     let tag = xml.tag_name().name();
     let explicit_id = xml.attribute("id").filter(|id| !id.is_empty());
@@ -171,9 +173,20 @@ fn parse_element(
         .filter(|child| child.node_type() == NodeType::Text)
         .filter_map(|child| child.text())
         .collect();
-    let has_text = !direct_text.trim().is_empty();
+    let has_significant_text = !direct_text.trim().is_empty();
     let has_element_children = xml.children().any(|child| child.is_element());
-    if has_text && !has_element_children {
+
+    let mut preserve_space = inherited_preserve_space;
+    if let Some(value) = props.get("xml:space").and_then(PropValue::as_str) {
+        match value {
+            "preserve" => preserve_space = true,
+            "default" => preserve_space = false,
+            _ => {}
+        }
+    }
+    let preserve_children = preserve_space || is_text_content_tag(tag);
+    let emit_text = has_significant_text || (preserve_children && !direct_text.is_empty());
+    if emit_text && !has_element_children {
         props.insert(TEXT_PROP.to_owned(), PropValue::String(direct_text));
     }
 
@@ -189,10 +202,11 @@ fn parse_element(
                 used_ids,
                 nodes,
                 &namespace_scope,
+                preserve_children,
             )?;
             children.push(child_id);
             element_index += 1;
-        } else if has_text && has_element_children && child.node_type() == NodeType::Text {
+        } else if emit_text && has_element_children && child.node_type() == NodeType::Text {
             let Some(run) = child.text() else {
                 continue;
             };
@@ -231,6 +245,10 @@ fn parse_element(
         },
     );
     Ok(node_id)
+}
+
+fn is_text_content_tag(tag: &str) -> bool {
+    matches!(tag, "text" | "tspan" | "textPath" | "title" | "desc")
 }
 
 fn allocate_node_id(

@@ -19,6 +19,7 @@ use vgit_core::{
 
 pub const CONFIG_FILE: &str = "config.json";
 pub const MERGE_STATE_FILE: &str = "merge-state.json";
+pub const SWITCH_TXN_FILE: &str = "switch-txn.json";
 pub const DEFAULT_BRANCH: &str = "main";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -238,6 +239,34 @@ pub struct SwitchOutcome {
     pub removed: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SwitchTxn {
+    version: u32,
+    target_branch: String,
+    target_commit: BlobHash,
+    files: BTreeMap<PathBuf, SnapshotHash>,
+    files_to_delete: Vec<PathBuf>,
+}
+
+impl SwitchTxn {
+    const VERSION: u32 = 1;
+
+    fn new(
+        target_branch: String,
+        target_commit: BlobHash,
+        files: BTreeMap<PathBuf, SnapshotHash>,
+        files_to_delete: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            version: Self::VERSION,
+            target_branch,
+            target_commit,
+            files,
+            files_to_delete,
+        }
+    }
+}
+
 pub struct Repo {
     pub root: PathBuf,
     pub store: Store,
@@ -297,6 +326,7 @@ impl Repo {
             config,
         };
         repo.normalize_config_paths()?;
+        repo.recover_switch_transaction()?;
         repo.align_config_with_head()?;
         Ok(repo)
     }
@@ -474,26 +504,78 @@ impl Repo {
             bail!(message);
         }
 
-        self.write_working_files(&target_graphs)?;
         let target_paths: BTreeSet<PathBuf> = target_manifest.files.keys().cloned().collect();
-        let mut removed = Vec::new();
-        for path in current_manifest.files.keys() {
-            if target_paths.contains(path) {
-                continue;
-            }
-            if self.remove_working_file(path)? {
-                removed.push(path.clone());
-            }
-        }
-        let formats = self.formats_for_manifest(&target_manifest)?;
-        self.set_tracked_files(formats);
-        self.config.head = branch.to_owned();
-        self.save_config()?;
+        let files_to_delete: Vec<PathBuf> = current_manifest
+            .files
+            .keys()
+            .filter(|path| !target_paths.contains(*path))
+            .cloned()
+            .collect();
+        let transaction = SwitchTxn::new(
+            branch.to_owned(),
+            target_commit,
+            target_manifest.files.clone(),
+            files_to_delete.clone(),
+        );
+        let bytes = serde_json::to_vec_pretty(&transaction)?;
+        self.store
+            .write_control_file(SWITCH_TXN_FILE, Some(&bytes))?;
+        vgit_core::failpoint("switch:txn-written");
+
+        self.apply_switch_transaction(&transaction)?;
         Ok(SwitchOutcome {
             commit: target_commit,
             restored: target_manifest.files.keys().cloned().collect(),
-            removed,
+            removed: files_to_delete,
         })
+    }
+
+    /// Completes an interrupted working-tree switch recorded in
+    /// `.vgit/switch-txn.json`.
+    pub fn recover_switch_transaction(&mut self) -> Result<bool> {
+        if !self.store.vgit_path().join(SWITCH_TXN_FILE).is_file() {
+            return Ok(false);
+        }
+        let _lock = self.lock()?;
+        let path = self.store.vgit_path().join(SWITCH_TXN_FILE);
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let bytes =
+            fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
+        let transaction: SwitchTxn = serde_json::from_slice(&bytes)
+            .with_context(|| format!("could not parse {}", path.display()))?;
+        if transaction.version != SwitchTxn::VERSION {
+            bail!(
+                "unsupported switch transaction version {}",
+                transaction.version
+            );
+        }
+        self.apply_switch_transaction(&transaction)?;
+        Ok(true)
+    }
+
+    fn apply_switch_transaction(&mut self, transaction: &SwitchTxn) -> Result<()> {
+        for (path, snapshot) in &transaction.files {
+            let graph = self.store.read_snapshot(*snapshot)?;
+            let format = self
+                .format_for_path(path)
+                .unwrap_or_else(|| Format::for_graph(&graph));
+            self.write_graph_file(path, format, &graph)?;
+        }
+        for path in &transaction.files_to_delete {
+            self.remove_working_file(path)?;
+        }
+        vgit_core::failpoint("switch:files-written");
+
+        let manifest = Manifest::new(transaction.files.clone());
+        let formats = self.formats_for_manifest(&manifest)?;
+        self.set_tracked_files(formats);
+        self.config.head = transaction.target_branch.clone();
+        self.save_config()?;
+        vgit_core::failpoint("switch:config-saved");
+        self.store.write_control_file(SWITCH_TXN_FILE, None)?;
+        Ok(())
     }
 
     fn dirty_working_files(

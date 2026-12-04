@@ -76,8 +76,10 @@ pub(crate) fn checkpoint(
     let commit = repo
         .store
         .commit_manifest_at(&branch, &manifest, message, author, now_unix())?;
+    vgit_core::failpoint("checkpoint:after-commit");
     repo.set_tracked_files(formats);
     repo.save_config()?;
+    vgit_core::failpoint("checkpoint:after-config");
 
     println!(
         "[{} {}] {}",
@@ -528,6 +530,7 @@ pub(crate) fn merge(target_branch: &str, message: Option<&str>, author: Author) 
     ensure_graph_formats(&repo, &result.files, &mut formats);
     repo.set_tracked_files(formats);
     repo.save_config()?;
+    vgit_core::failpoint("merge:files-written");
 
     if result.conflicts.is_empty() {
         let manifest = repo.manifest_for_graphs(&result.files)?;
@@ -539,6 +542,7 @@ pub(crate) fn merge(target_branch: &str, message: Option<&str>, author: Author) 
             author,
             now_unix(),
         )?;
+        vgit_core::failpoint("merge:after-commit");
         println!(
             "Merged '{target_branch}' into '{branch}' cleanly ({})",
             short_hash(commit)
@@ -550,6 +554,7 @@ pub(crate) fn merge(target_branch: &str, message: Option<&str>, author: Author) 
     }
 
     repo.save_merge_state(&state)?;
+    vgit_core::failpoint("merge:state-saved");
     eprintln!(
         "vgit: {} unresolved semantic conflict{} while merging '{}' into '{}'",
         result.conflicts.len(),

@@ -1,4 +1,4 @@
-# vgit architecture (Milestone 5 / v1.0 release gate)
+# vgit architecture (Milestone 5.1 / v1.0 release gate)
 
 ## 1. SceneGraph: the universal IR
 
@@ -73,6 +73,9 @@ Adapters own format-specific identity and typing. The core never sees source tex
   text and element children, each text run becomes a synthetic `#text` scene node interleaved in
   the parent `children` vector. The serializer emits text nodes in place instead of hoisting text
   before child elements. Simple text-only elements retain the legacy `#text` property.
+- Whitespace-only runs between child elements are retained for text-content elements (`text`,
+  `tspan`, `textPath`, `title`, `desc`) and anywhere `xml:space="preserve"` is in scope. The
+  attribute is inherited by descendants and can be reset with `xml:space="default"`.
 - Serialization is canonical, escaped, deterministic, and emits a valid SVG document plus an
   optional SVG preview.
 
@@ -150,6 +153,7 @@ handed to an agent before every conflict is settled.
   oplog.jsonl          one JSON record per reversible ref operation
   lock                 advisory repository mutation lock
   txn.json             write-ahead transaction journal (present only mid-transaction)
+  switch-txn.json      recoverable working-tree switch journal (present only mid-switch)
   redo.json            persistent undo/redo stack
 ```
 
@@ -185,6 +189,9 @@ handed to an agent before every conflict is settled.
   manifest, covering a crash between a store transaction and a subsequent config write.
 - Refs, config, merge state, and working files are written via unique temp file + atomic rename.
   Oplog appends happen only while holding the repository lock and are synced before release.
+- Parent-directory fsync failures are propagated as durability errors. Known benign platform
+  limitations (`InvalidInput`, `Unsupported`, and Windows directory-handle/access errors) are
+  treated as success explicitly rather than silently ignoring every error.
 - `undo_last()` restores the affected branch, truncates the oplog entry, and persists the entry to
   `redo.json` in one transaction. `redo_last()` reverses that transaction. Both survive process
   restarts; a new mutation clears the redo stack in its journal.
@@ -245,6 +252,11 @@ Commands map directly onto core operations:
   untracked target collisions, writes the target manifest, removes tracked files absent from the
   target (pruning empty directories), and updates the tracked-file map. `--force` bypasses the
   guard. Empty target manifests are supported.
+- Before touching working-tree files, `switch` writes `.vgit/switch-txn.json` recording the target
+  branch/commit, target path to snapshot mappings, and files to delete. It then applies writes,
+  deletions, and config updates, removes the journal only after success. `Repo::open_at` acquires
+  the repository lock and deterministically completes any leftover switch journal, so interrupting
+  a switch at the journal, file-write, or config phase recovers on the next command.
 - `merge` finds a common commit ancestor, loads all three manifests, and merges the union of file
   paths. Present/present files use semantic node merge; add/add and modify/delete cases become
   path-keyed file conflicts. A clean result creates a manifest merge commit; otherwise it writes
@@ -344,8 +356,14 @@ manifest path are passed through the sandbox resolver before reads or writes.
 
 ## 10. Boundaries
 
-Milestone 5 is the v1.0 reliability gate. vgit has no network listener and no UI. `vgit-html` is a
-pure renderer, the CLI owns Git process and conflict-state interactions, and the MCP server owns
+Milestone 5.1 is the v1.0 reliability gate. vgit has no network listener and no UI. `vgit-html` is
+a pure renderer, the CLI owns Git process and conflict-state interactions, and the MCP server owns
 JSON-RPC and its filesystem sandbox. Semantic rules, manifests, transactions, locking, undo/redo,
 and reconciliation remain in `vgit-core`; format identity and mixed-content preservation remain in
 `vgit-adapters`.
+
+Release testing uses a `test-failpoints` feature. It compiles to an empty inline no-op in normal
+builds; when enabled, `VGIT_FAILPOINT` aborts a real CLI subprocess at named checkpoint, switch, or
+merge phases. Integration tests then reopen the repository in a fresh process and verify refs,
+oplog, manifests, redo state, and working-tree files. GitHub Actions runs the workspace suite plus
+the failpoint suite on Ubuntu and macOS.

@@ -246,3 +246,53 @@ fn mixed_content_with_multiple_children_never_reorders_text_runs() {
     assert!(serialized.contains("<text id=\"t\"><tspan>A</tspan> + <tspan>B</tspan> = C</text>"));
     assert_eq!(adapter.parse(serialized.as_bytes()).unwrap(), graph);
 }
+
+#[test]
+fn default_mixed_content_preserves_inter_element_spaces() {
+    let source = r##"<svg xmlns="http://www.w3.org/2000/svg"><text id="t"><tspan>Hello</tspan> <tspan>world</tspan></text></svg>"##;
+    let adapter = SvgAdapter::new();
+    let graph = adapter.parse(source.as_bytes()).unwrap();
+    let text = graph.node(&NodeId::from("t")).unwrap();
+    let kinds: Vec<&str> = text
+        .children
+        .iter()
+        .map(|id| graph.node(id).unwrap().kind.as_str())
+        .collect();
+    assert_eq!(kinds, vec!["tspan", TEXT_NODE_KIND, "tspan"]);
+    assert_eq!(
+        graph
+            .node(&text.children[1])
+            .unwrap()
+            .props
+            .get(TEXT_PROP)
+            .and_then(PropValue::as_str),
+        Some(" ")
+    );
+
+    let serialized = String::from_utf8(adapter.serialize(&graph).unwrap()).unwrap();
+    assert!(serialized.contains("<text id=\"t\"><tspan>Hello</tspan> <tspan>world</tspan></text>"));
+    assert_eq!(adapter.parse(serialized.as_bytes()).unwrap(), graph);
+}
+
+#[test]
+fn xml_space_preserve_keeps_leading_trailing_and_inter_element_whitespace() {
+    let source = r##"<svg xmlns="http://www.w3.org/2000/svg"><text id="t" xml:space="preserve">  <tspan>Hello</tspan>   <tspan>world</tspan>  </text></svg>"##;
+    let adapter = SvgAdapter::new();
+    let graph = adapter.parse(source.as_bytes()).unwrap();
+    let text = graph.node(&NodeId::from("t")).unwrap();
+    assert_eq!(text.children.len(), 5);
+    let runs: Vec<&str> = text
+        .children
+        .iter()
+        .filter_map(|id| graph.node(id))
+        .filter(|node| node.kind == TEXT_NODE_KIND)
+        .filter_map(|node| node.props.get(TEXT_PROP).and_then(PropValue::as_str))
+        .collect();
+    assert_eq!(runs, vec!["  ", "   ", "  "]);
+
+    let serialized = String::from_utf8(adapter.serialize(&graph).unwrap()).unwrap();
+    assert!(serialized.contains(
+        "<text id=\"t\" xml:space=\"preserve\">  <tspan>Hello</tspan>   <tspan>world</tspan>  </text>"
+    ));
+    assert_eq!(adapter.parse(serialized.as_bytes()).unwrap(), graph);
+}

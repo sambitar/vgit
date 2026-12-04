@@ -23,3 +23,6 @@ vgit-mcp = { path = "../vgit-mcp" }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+test-failpoints = ["vgit-core/test-failpoints", "vgit-mcp/test-failpoints"]

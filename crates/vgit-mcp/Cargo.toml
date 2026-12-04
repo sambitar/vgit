@@ -16,3 +16,6 @@ vgit-html = { path = "../vgit-html" }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+test-failpoints = ["vgit-core/test-failpoints"]

@@ -44,3 +44,21 @@ pub use store::{
     SnapshotHash, Store,
 };
 pub use value::PropValue;
+
+/// Test-only process failpoint. In production this is an empty inline no-op.
+///
+/// When the `test-failpoints` feature is enabled, setting `VGIT_FAILPOINT` to
+/// the requested name aborts the process immediately before the next phase.
+#[cfg(feature = "test-failpoints")]
+#[inline(never)]
+pub fn failpoint(name: &str) {
+    if std::env::var("VGIT_FAILPOINT").ok().as_deref() == Some(name) {
+        eprintln!("vgit failpoint reached: {name}");
+        std::process::abort();
+    }
+}
+
+/// Production/test default: zero-overhead no-op failpoint.
+#[cfg(not(feature = "test-failpoints"))]
+#[inline(always)]
+pub fn failpoint(_name: &str) {}

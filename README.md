@@ -6,6 +6,7 @@
 
 **Semantic version control for visual & structured assets — SVGs, W3C design tokens, creative tools, and AI agents.**
 
+[![CI](https://github.com/sambitar/vgit/actions/workflows/ci.yml/badge.svg)](https://github.com/sambitar/vgit/actions/workflows/ci.yml)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MCP Ready](https://img.shields.io/badge/MCP-10%20agent%20tools-purple.svg)](#ai-agents-over-mcp)
@@ -99,7 +100,7 @@ vgit diff examples/vgit-logo/base.svg examples/vgit-logo/merged.svg --html diff.
 | **Merge conflicts** | `<<<<<<< HEAD` corrupts SVG/JSON | **Non-blocking `Conflict` records** — working files stay valid and resolvable via `vgit resolve` |
 | **Visual review** | Raw XML / JSON text | **Offline single-file HTML diff** (Side-by-Side, Swipe Slider, Onion-Skin + color swatches) |
 | **Multi-agent safety** | Concurrent writes race or clobber | **Advisory repo lock + `expected_head` CAS** + atomic writes + global `oplog` (`vgit undo` / `vgit redo`) |
-| **Crash safety** | Partial ref/oplog updates | **Write-ahead `.vgit/txn.json`**, idempotent replay, fsync + atomic rename |
+| **Crash safety** | Partial ref/oplog/working-tree updates | **Write-ahead `.vgit/txn.json` + `.vgit/switch-txn.json`**, idempotent replay, fsync + atomic rename |
 | **AI agent tooling** | No node-level semantics | **Sandboxed stdio MCP (`vgit mcp`)** with `Agent` vs `Human` history & `vgit_cherry_pick_node` |
 
 ---
@@ -120,7 +121,7 @@ vgit diff examples/vgit-logo/base.svg examples/vgit-logo/merged.svg --html diff.
 - **Ordered SVG Mixed Content** — Text runs around child elements (`<text>Hello <tspan>world</tspan>!</text>`) are represented as ordered synthetic text nodes, so serialization never reorders text around tags.
 - **Interactive Offline Visual Diffs (`vgit-html`)** — Zero-CDN single-file HTML report with **Side-by-Side**, **Swipe Slider**, and **Onion-Skin** modes, searchable/filterable change panels, inline color swatches, click-to-highlight IDs, XSS SVG sanitization, and structured token diff tables.
 - **Concurrency-Safe BLAKE3 Store & `oplog`** — Content-addressed snapshots and blobs deduplicate assets across branches, guarded by `.vgit/lock`, atomic writes, and `expected_head` CAS.
-- **Write-Ahead Crash Recovery & Persistent Redo** — Ref/oplog/config/merge-state mutations journal their intent to `.vgit/txn.json` before changing state. `Store::open` and every mutation replay or complete unfinished transactions idempotently. `vgit undo` pushes entries to `.vgit/redo.json`, so `vgit redo` survives process restarts.
+- **Write-Ahead Crash Recovery & Persistent Redo** — Ref/oplog/config/merge-state mutations journal their intent to `.vgit/txn.json` before changing state. `Store::open` and every mutation replay or complete unfinished transactions idempotently. Branch switches journal target commits, content-addressed file writes, and deletions to `.vgit/switch-txn.json`, and the next command deterministically completes an interrupted working-tree switch. `vgit undo` pushes entries to `.vgit/redo.json`, so `vgit redo` survives process restarts.
 
 ---
 
@@ -344,17 +345,17 @@ Implement `SceneAdapter` to plug in any custom format, and call `vgit_html::rend
 cargo test --workspace
 ```
 
-All workspace tests cover graph invariants, deterministic canonicalization, typed diffs, 3-way merges and fuzzing, non-blocking conflicts, BLAKE3 dedupe, concurrent checkpoint CAS/locking, ID-less SVG fingerprint reconciliation, ordered mixed content, multi-file manifests and lifecycle commands, WAL crash recovery at every phase, persistent undo/redo, offline HTML rendering & sanitization, native and Git merge-driver conflicts, and MCP JSON-RPC security.
+All workspace tests cover graph invariants, deterministic canonicalization, typed diffs, 3-way merges and fuzzing, non-blocking conflicts, BLAKE3 dedupe, concurrent checkpoint CAS/locking, ID-less SVG fingerprint reconciliation, ordered mixed content including whitespace and `xml:space="preserve"`, multi-file manifests and lifecycle commands, WAL crash recovery at every phase, recoverable working-tree switches, persistent undo/redo, offline HTML rendering & sanitization, native and Git merge-driver conflicts, and MCP JSON-RPC security. A feature-gated suite spawns real `vgit` subprocesses, aborts them at controlled failpoints during checkpoint/switch/merge, and verifies recovery in fresh processes. GitHub Actions runs the suite on Ubuntu and macOS.
 
 ### v1.0 release gate
 
 | Required behavior | Automated coverage |
 | :--- | :--- |
-| Crash recovery mid-commit/merge | Transaction journal tests for after-journal, after-ref, and after-oplog phases |
+| Crash recovery mid-commit/merge/switch | Transaction journal tests plus real subprocess failpoint recovery for checkpoint, switch, and merge |
 | Concurrent checkpoints without lost history | Store-level and simultaneous CLI checkpoint tests |
 | Deletion, rename, untracking | `vgit rm`, `vgit mv`, `vgit untrack` integration tests |
-| Branch switching with differing file sets | Exact working-directory + manifest tests, including empty manifests |
-| SVG mixed-content round-trip | `<text>` + `<tspan>` ordered-run round-trip tests |
+| Branch switching with differing file sets | Exact working-directory + manifest tests, empty manifests, and interrupted-switch completion at each failpoint |
+| SVG mixed-content round-trip | Ordered text-run tests plus default inter-element spaces and `xml:space="preserve"` |
 | ID-less insertion/deletion/reordering | Typed semantic diff and merge identity tests |
 | Ambiguous identical elements | Disjoint-edit preservation and deterministic insertion/deletion/reorder tests |
 | Native + Git conflict resolution | Standalone merge/resolve and `.git/vgit` merge-driver state tests |
